@@ -1,0 +1,12 @@
+/home/xubm/.dev/rs/mewsic_rs/target/debug/deps/libmpv-053d0bcc3961806e.d: /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/lib.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/errors.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/events.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/protocol.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/render.rs
+
+/home/xubm/.dev/rs/mewsic_rs/target/debug/deps/liblibmpv-053d0bcc3961806e.rlib: /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/lib.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/errors.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/events.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/protocol.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/render.rs
+
+/home/xubm/.dev/rs/mewsic_rs/target/debug/deps/liblibmpv-053d0bcc3961806e.rmeta: /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/lib.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/errors.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/events.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/protocol.rs /home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/render.rs
+
+/home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/lib.rs:
+/home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv.rs:
+/home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/errors.rs:
+/home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/events.rs:
+/home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/protocol.rs:
+/home/xubm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libmpv-2.0.1/src/mpv/render.rs:
