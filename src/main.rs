@@ -4,10 +4,12 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use directories::ProjectDirs;
+use libmpv2::Mpv;
 use ratatui::{
     backend::{Backend, CrosstermBackend},
     layout::{Constraint, Direction, Layout},
-    widgets::{Block, Borders, List, ListItem, Paragraph},
+    style::{Color, Modifier, Style},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
     Terminal,
 };
 use rs_ytmusic_api::MusicClient;
@@ -44,6 +46,8 @@ struct AppState {
     search_results: Vec<SongResult>,
     status_msg: String,
     config: AppConfig,
+    list_state: ListState,
+    mpv: Mpv,
 }
 
 fn load_config() -> AppConfig {
@@ -78,12 +82,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let config = load_config();
 
+    let mpv = Mpv::new()?;
+
+    mpv.set_property("ytdl", true)?;
+    mpv.set_property("ytdl-format", "bestaudio/best")?;
+    mpv.set_property("video", false)?;
+    mpv.set_property("vo", "null")?;
+    mpv.set_property("hwdec", "no")?;
+
+    mpv.set_property("cache", "no")?; 
+    mpv.set_property("demuxer-max-bytes", 500_000_i64)?; 
+    mpv.set_property("demuxer-max-back-bytes", 0_i64)?;
+    mpv.set_property("vd-lavc-threads", 1_i64)?; 
+    mpv.set_property("ad-lavc-threads", 1_i64)?; 
+    mpv.set_property("audio-buffer", 0.2)?;
+
     let mut state = AppState {
         input_mode: false,
         input_text: String::new(),
         search_results: Vec::new(),
-        status_msg: format!("SYS_STATUS: READY. [CONFIG LIMIT: {}] Press 'i' to search, 'q' to quit.", config.search_limit),
+        status_msg: format!("SYS_STATUS: READY. [CONFIG LIMIT: {}] Press 'i' or 'Tab' to search, 'q' to quit.", config.search_limit),
         config,
+        list_state: ListState::default(),
+        mpv,
     };
 
     let (tx, mut rx) = mpsc::channel::<AppEvent>(32);
@@ -93,6 +114,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             match event {
                 AppEvent::SearchCompleted(results) => {
                     state.search_results = results;
+                    state.list_state.select(if state.search_results.is_empty() { None } else { Some(0) });
                     state.status_msg = "SYS_STATUS: SEARCH COMPLETE. DATA RECEIVED.".to_string();
                 }
                 AppEvent::SearchError(err) => {
@@ -101,7 +123,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
         }
 
-        terminal.draw(|f| ui(f, &state))?;
+        terminal.draw(|f| ui(f, &mut state))?;
 
         if event::poll(Duration::from_millis(50))? {
             if let Event::Key(key) = event::read()? {
@@ -136,6 +158,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             state.input_mode = false;
                             state.status_msg = "SYS_STATUS: SEARCH ABORTED.".to_string();
                         }
+                        KeyCode::Tab => {
+                            state.input_mode = false;
+                            state.status_msg = "SYS_STATUS: RESULTS FOCUSED. Press 'Tab' or 'i' to search.".to_string();
+                        }
                         _ => {}
                     }
                 } else {
@@ -143,8 +169,54 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         KeyCode::Char('q') | KeyCode::Esc => break,
                         KeyCode::Char('i') => {
                             state.input_mode = true;
-                            state.input_text.clear();
                             state.status_msg = "SYS_STATUS: INPUT MODE ACTIVE. TYPE QUERY...".to_string();
+                        }
+                        KeyCode::Tab => {
+                            state.input_mode = true;
+                            state.status_msg = "SYS_STATUS: INPUT MODE ACTIVE. TYPE QUERY...".to_string();
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if !state.search_results.is_empty() {
+                                let i = match state.list_state.selected() {
+                                    Some(i) => {
+                                        if i >= state.search_results.len() - 1 {
+                                            0
+                                        } else {
+                                            i + 1
+                                        }
+                                    }
+                                    None => 0,
+                                };
+                                state.list_state.select(Some(i));
+                            }
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            if !state.search_results.is_empty() {
+                                let i = match state.list_state.selected() {
+                                    Some(i) => {
+                                        if i == 0 {
+                                            state.search_results.len() - 1
+                                        } else {
+                                            i - 1
+                                        }
+                                    }
+                                    None => 0,
+                                };
+                                state.list_state.select(Some(i));
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if let Some(i) = state.list_state.selected() {
+                                if let Some(track) = state.search_results.get(i) {
+                                    state.status_msg = format!("SYS_STATUS: BUFFERING -> {} // {}", track.title, track.artist);
+                                    let url = format!("https://www.youtube.com/watch?v={}", track.id);
+                                    if let Err(e) = state.mpv.command("loadfile", &[&url, "replace"]) {
+                                        state.status_msg = format!("SYS_ERR: PLAYBACK FAILED - {}", e);
+                                    } else {
+                                        let _ = state.mpv.set_property("pause", false);
+                                    }
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -178,7 +250,7 @@ async fn perform_search(query: &str, limit: usize) -> Result<Vec<SongResult>, Bo
     Ok(parsed_results)
 }
 
-fn ui(f: &mut ratatui::Frame, state: &AppState) {
+fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
     let size = f.size();
 
     let main_layout = Layout::default()
@@ -193,8 +265,8 @@ fn ui(f: &mut ratatui::Frame, state: &AppState) {
     let inner_layout = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(40),
-            Constraint::Percentage(60),
+            Constraint::Percentage(50),
+            Constraint::Percentage(50),
         ])
         .split(main_layout[1]);
 
@@ -214,25 +286,40 @@ fn ui(f: &mut ratatui::Frame, state: &AppState) {
         format!("> {}█", state.input_text)
     } else {
         if state.input_text.is_empty() {
-            "> AWAITING QUERY... (Press 'i')".to_string()
+            "> AWAITING QUERY... (Press 'i' or 'Tab')".to_string()
         } else {
             format!("> {}", state.input_text)
         }
     };
 
+    let search_border_style = if state.input_mode {
+        Style::default().fg(Color::Green)
+    } else {
+        Style::default()
+    };
+
     let search_box = Paragraph::new(search_display)
-        .block(Block::default().borders(Borders::ALL).title(" Search "));
+        .block(Block::default().borders(Borders::ALL).title(" Search ").border_style(search_border_style));
     f.render_widget(search_box, left_layout[0]);
 
     let list_items: Vec<ListItem> = state
         .search_results
         .iter()
-        .map(|res| ListItem::new(format!(" > {} // {}", res.title, res.artist)))
+        .map(|res| ListItem::new(format!(" {} // {}", res.title, res.artist)))
         .collect();
 
+    let results_border_style = if !state.input_mode {
+        Style::default().fg(Color::Green)
+    } else {
+        Style::default()
+    };
+
     let results_list = List::new(list_items)
-        .block(Block::default().borders(Borders::ALL).title(" Results "));
-    f.render_widget(results_list, left_layout[1]);
+        .block(Block::default().borders(Borders::ALL).title(" Results ").border_style(results_border_style))
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol(">> ");
+
+    f.render_stateful_widget(results_list, left_layout[1], &mut state.list_state);
 
     let right_pane = Paragraph::new("SYSTEM IDLE\n\nAwaiting track selection.")
         .block(Block::default().borders(Borders::ALL).title(" Dashboard "));
