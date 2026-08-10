@@ -7,3 +7,8 @@ edition = "2021"
 libmpv2 = "6.0.0"
 ratatui = "0.26.0"
 crossterm = "0.27.0"
+tokio = { version = "1.36.0", features = ["full"] }
+rs-ytmusic-api = "0.1.1"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+directories = "5.0"

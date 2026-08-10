@@ -3,64 +3,184 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use directories::ProjectDirs;
 use ratatui::{
     backend::{Backend, CrosstermBackend},
     layout::{Constraint, Direction, Layout},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, List, ListItem, Paragraph},
     Terminal,
 };
-use std::{error::Error, io};
+use rs_ytmusic_api::MusicClient;
+use serde::{Deserialize, Serialize};
+use std::{error::Error, fs, io, path::PathBuf, time::Duration};
+use tokio::sync::mpsc;
 
-fn main() -> Result<(), Box<dyn Error>> {
-    // 1. Setup the terminal
-    // Raw mode prevents the terminal from intercepting inputs (like Ctrl+C) and hides the cursor
+enum AppEvent {
+    SearchCompleted(Vec<SongResult>),
+    SearchError(String),
+}
+
+#[derive(Clone)]
+struct SongResult {
+    title: String,
+    artist: String,
+    id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct AppConfig {
+    pub search_limit: usize,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self { search_limit: 12 }
+    }
+}
+
+struct AppState {
+    input_mode: bool,
+    input_text: String,
+    search_results: Vec<SongResult>,
+    status_msg: String,
+    config: AppConfig,
+}
+
+fn load_config() -> AppConfig {
+    if let Some(proj_dirs) = ProjectDirs::from("com", "mewsic", "mewsic_rs") {
+        let config_dir = proj_dirs.config_dir();
+        let config_file: PathBuf = config_dir.join("config.toml");
+
+        if config_file.exists() {
+            if let Ok(config_str) = fs::read_to_string(config_file) {
+                if let Ok(config) = toml::from_str(&config_str) {
+                    return config;
+                }
+            }
+        } else {
+            let _ = fs::create_dir_all(config_dir);
+            let default_config = AppConfig::default();
+            if let Ok(toml_str) = toml::to_string_pretty(&default_config) {
+                let _ = fs::write(config_file, toml_str);
+            }
+        }
+    }
+    AppConfig::default()
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    // AlternateScreen gives us a clean slate and restores the terminal when we exit
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    // 2. Run the main event loop
-    let res = run_app(&mut terminal);
+    let config = load_config();
 
-    // 3. Restore the terminal on exit (even if it crashes)
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen
-    )?;
-    terminal.show_cursor()?;
+    let mut state = AppState {
+        input_mode: false,
+        input_text: String::new(),
+        search_results: Vec::new(),
+        status_msg: format!("SYS_STATUS: READY. [CONFIG LIMIT: {}] Press 'i' to search, 'q' to quit.", config.search_limit),
+        config,
+    };
 
-    if let Err(err) = res {
-        println!("{:?}", err);
-    }
+    let (tx, mut rx) = mpsc::channel::<AppEvent>(32);
 
-    Ok(())
-}
-
-fn run_app<B: Backend>(terminal: &mut Terminal<B>) -> io::Result<()> {
     loop {
-        // Draw the UI frame
-        terminal.draw(|f| ui(f))?;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AppEvent::SearchCompleted(results) => {
+                    state.search_results = results;
+                    state.status_msg = "SYS_STATUS: SEARCH COMPLETE. DATA RECEIVED.".to_string();
+                }
+                AppEvent::SearchError(err) => {
+                    state.status_msg = format!("SYS_ERR: {}", err);
+                }
+            }
+        }
 
-        // Listen for keyboard events
-        if event::poll(std::time::Duration::from_millis(50))? {
+        terminal.draw(|f| ui(f, &state))?;
+
+        if event::poll(Duration::from_millis(50))? {
             if let Event::Key(key) = event::read()? {
-                match key.code {
-                    // Quit the app on 'q' or Esc
-                    KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                    _ => {}
+                if state.input_mode {
+                    match key.code {
+                        KeyCode::Enter => {
+                            state.input_mode = false;
+                            state.status_msg = format!("SYS_STATUS: FETCHING DATA FOR '{}'...", state.input_text.to_uppercase());
+                            
+                            let query = state.input_text.clone();
+                            let limit = state.config.search_limit;
+                            let tx_clone = tx.clone();
+                            
+                            tokio::spawn(async move {
+                                match perform_search(&query, limit).await {
+                                    Ok(results) => {
+                                        let _ = tx_clone.send(AppEvent::SearchCompleted(results)).await;
+                                    }
+                                    Err(e) => {
+                                        let _ = tx_clone.send(AppEvent::SearchError(e.to_string())).await;
+                                    }
+                                }
+                            });
+                        }
+                        KeyCode::Char(c) => {
+                            state.input_text.push(c);
+                        }
+                        KeyCode::Backspace => {
+                            state.input_text.pop();
+                        }
+                        KeyCode::Esc => {
+                            state.input_mode = false;
+                            state.status_msg = "SYS_STATUS: SEARCH ABORTED.".to_string();
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Char('q') | KeyCode::Esc => break,
+                        KeyCode::Char('i') => {
+                            state.input_mode = true;
+                            state.input_text.clear();
+                            state.status_msg = "SYS_STATUS: INPUT MODE ACTIVE. TYPE QUERY...".to_string();
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
     }
+
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+
+    Ok(())
 }
 
-fn ui(f: &mut ratatui::Frame) {
+async fn perform_search(query: &str, limit: usize) -> Result<Vec<SongResult>, Box<dyn Error + Send + Sync>> {
+    let client = MusicClient::new().init().await.map_err(|e| e.to_string())?;
+    
+    let songs = client.find_songs(query).await.map_err(|e| e.to_string())?;
+    
+    let mut parsed_results = Vec::new();
+    
+    for song in songs.into_iter().take(limit) {
+        parsed_results.push(SongResult {
+            title: song.name,
+            artist: song.artist.name,
+            id: song.video_id,
+        });
+    }
+    
+    Ok(parsed_results)
+}
+
+fn ui(f: &mut ratatui::Frame, state: &AppState) {
     let size = f.size();
 
-    // Split the screen vertically into: Header (3 lines), Main Content (rest), Status Bar (3 lines)
     let main_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -70,7 +190,6 @@ fn ui(f: &mut ratatui::Frame) {
         ])
         .split(size);
 
-    // Split the Main Content horizontally into Left Pane (40%) and Right Pane (60%)
     let inner_layout = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -79,23 +198,47 @@ fn ui(f: &mut ratatui::Frame) {
         ])
         .split(main_layout[1]);
 
-    // Header
-    let header = Paragraph::new("  Mewsic (Rust Edition)")
+    let header = Paragraph::new(" Mewsic (Rust Edition)")
         .block(Block::default().borders(Borders::ALL));
     f.render_widget(header, main_layout[0]);
 
-    // Left Pane (Search Box & Results)
-    let left_pane = Paragraph::new("> AWAITING QUERY...")
-        .block(Block::default().borders(Borders::ALL).title(" Search & Results "));
-    f.render_widget(left_pane, inner_layout[0]);
+    let left_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(0),
+        ])
+        .split(inner_layout[0]);
 
-    // Right Pane (Volume, Art, Progress)
+    let search_display = if state.input_mode {
+        format!("> {}█", state.input_text)
+    } else {
+        if state.input_text.is_empty() {
+            "> AWAITING QUERY... (Press 'i')".to_string()
+        } else {
+            format!("> {}", state.input_text)
+        }
+    };
+
+    let search_box = Paragraph::new(search_display)
+        .block(Block::default().borders(Borders::ALL).title(" Search "));
+    f.render_widget(search_box, left_layout[0]);
+
+    let list_items: Vec<ListItem> = state
+        .search_results
+        .iter()
+        .map(|res| ListItem::new(format!(" > {} // {}", res.title, res.artist)))
+        .collect();
+
+    let results_list = List::new(list_items)
+        .block(Block::default().borders(Borders::ALL).title(" Results "));
+    f.render_widget(results_list, left_layout[1]);
+
     let right_pane = Paragraph::new("SYSTEM IDLE\n\nAwaiting track selection.")
         .block(Block::default().borders(Borders::ALL).title(" Dashboard "));
     f.render_widget(right_pane, inner_layout[1]);
 
-    // Status Bar
-    let status_bar = Paragraph::new("SYS_STATUS: TUI SKELETON READY")
+    let status_bar = Paragraph::new(state.status_msg.clone())
         .block(Block::default().borders(Borders::ALL));
     f.render_widget(status_bar, main_layout[2]);
 }
