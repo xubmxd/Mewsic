@@ -8,15 +8,17 @@ use image::DynamicImage;
 use libmpv2::Mpv;
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout},
+    layout::{Alignment, Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+    text::{Line, Span},
+    widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph},
     Terminal,
 };
 use ratatui_image::{picker::Picker, protocol::StatefulProtocol, StatefulImage};
 use rs_ytmusic_api::MusicClient;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashSet, VecDeque},
     error::Error,
     fs, io,
     path::PathBuf,
@@ -31,6 +33,7 @@ enum AppEvent {
     SearchError(String),
     PlayingArtLoaded(String, DynamicImage),
     PreviewArtLoaded(String, DynamicImage),
+    RecommendationsLoaded(Vec<SongResult>),
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -38,14 +41,22 @@ struct SongResult {
     title: String,
     artist: String,
     id: String,
+    #[serde(default)]
+    artwork_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct AppConfig {
+struct AppConfig {
     pub search_limit: usize,
     pub volume_up_bind: char,
     pub volume_down_bind: char,
     pub play_pause_bind: char,
+    pub seek_forward_bind: char,
+    pub seek_backward_bind: char,
+    pub skip_track_bind: char,
+    pub set_next_bind: char,
+    pub play_previous_bind: char,
+    pub loop_bind: char,
 }
 
 impl Default for AppConfig {
@@ -55,12 +66,18 @@ impl Default for AppConfig {
             volume_up_bind: '=',
             volume_down_bind: '-',
             play_pause_bind: ' ',
+            seek_forward_bind: ']',
+            seek_backward_bind: '[',
+            skip_track_bind: 's',
+            set_next_bind: 'n',
+            play_previous_bind: 'p',
+            loop_bind: 'l',
         }
     }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct SavedState {
+struct SavedState {
     pub volume: f64,
     pub last_track: Option<SongResult>,
 }
@@ -86,12 +103,23 @@ struct AppState {
     saved_state: SavedState,
     picker: Picker,
     client: Arc<MusicClient>,
+    current_track_id: Option<String>,
     playing_art: Option<StatefulProtocol>,
     preview_art: Option<StatefulProtocol>,
     playing_task: Option<JoinHandle<()>>,
     preview_task: Option<JoinHandle<()>>,
+    search_task: Option<JoinHandle<()>>,
     last_nav_time: Option<Instant>,
     preview_target_id: Option<String>,
+    playback_position: f64,
+    playback_duration: f64,
+    is_buffering: bool,
+    looping: bool,
+    upcoming_track: Option<SongResult>,
+    play_history: HashSet<String>,
+    play_history_queue: VecDeque<String>,
+    previous_tracks: Vec<SongResult>,
+    rec_task: Option<JoinHandle<()>>,
 }
 
 fn load_config() -> AppConfig {
@@ -145,30 +173,139 @@ fn save_state(state: &SavedState) {
     }
 }
 
-fn fetch_playing_art(track_id: String, tx: mpsc::Sender<AppEvent>) -> JoinHandle<()> {
+fn process_artwork(img: DynamicImage) -> DynamicImage {
+    let w = img.width();
+    let h = img.height();
+    if w == h {
+        return img;
+    }
+    
+    let art_dim = if (w * 3).abs_diff(h * 4) <= 10 {
+        w * 9 / 16
+    } else if (w * 9).abs_diff(h * 16) <= 10 {
+        h
+    } else {
+        w.min(h)
+    };
+    
+    let x = (w - art_dim) / 2;
+    let y = (h - art_dim) / 2;
+    img.crop_imm(x, y, art_dim, art_dim)
+}
+
+fn fetch_playing_art(track_id: String, url: String, tx: mpsc::Sender<AppEvent>) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let url = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track_id);
         if let Ok(resp) = reqwest::get(&url).await {
             if let Ok(bytes) = resp.bytes().await {
                 if let Ok(img) = image::load_from_memory(&bytes) {
-                    let _ = tx.send(AppEvent::PlayingArtLoaded(track_id, img)).await;
+                    drop(bytes);
+                    let processed = process_artwork(img);
+                    let _ = tx.send(AppEvent::PlayingArtLoaded(track_id, processed)).await;
                 }
             }
         }
     })
 }
 
-fn fetch_preview_art(track_id: String, tx: mpsc::Sender<AppEvent>) -> JoinHandle<()> {
+fn fetch_preview_art(track_id: String, url: String, tx: mpsc::Sender<AppEvent>) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let url = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track_id);
         if let Ok(resp) = reqwest::get(&url).await {
             if let Ok(bytes) = resp.bytes().await {
                 if let Ok(img) = image::load_from_memory(&bytes) {
-                    let _ = tx.send(AppEvent::PreviewArtLoaded(track_id, img)).await;
+                    drop(bytes);
+                    let processed = process_artwork(img);
+                    let _ = tx.send(AppEvent::PreviewArtLoaded(track_id, processed)).await;
                 }
             }
         }
     })
+}
+
+fn execute_play(
+    state: &mut AppState,
+    track: SongResult,
+    tx: mpsc::Sender<AppEvent>,
+    is_back: bool,
+    start_paused: bool,
+) {
+    if !is_back {
+        if let Some(curr) = state.saved_state.last_track.clone() {
+            state.previous_tracks.push(curr);
+            if state.previous_tracks.len() > 50 {
+                state.previous_tracks.remove(0);
+            }
+        }
+    }
+    
+    let track_id = track.id.clone();
+    if !state.play_history.contains(&track_id) {
+        if state.play_history_queue.len() == 500 {
+            if let Some(old_id) = state.play_history_queue.pop_front() {
+                state.play_history.remove(&old_id);
+            }
+        }
+        state.play_history_queue.push_back(track_id.clone());
+        state.play_history.insert(track_id.clone());
+    }
+
+    state.status_msg = format!("SYS_STATUS: BUFFERING -> {} // {}", track.title, track.artist);
+    let url = format!("https://www.youtube.com/watch?v={}", track.id);
+    if let Err(e) = state.mpv.command("loadfile", &[&url, "replace"]) {
+        state.status_msg = format!("SYS_ERR: PLAYBACK FAILED - {}", e);
+    } else {
+        let _ = state.mpv.set_property("pause", start_paused);
+        state.saved_state.last_track = Some(track.clone());
+        save_state(&state.saved_state);
+        
+        if let Some(task) = state.preview_task.take() { task.abort(); }
+        if let Some(task) = state.playing_task.take() { task.abort(); }
+        if let Some(task) = state.rec_task.take() { task.abort(); }
+        
+        state.preview_art = None;
+        state.playing_art = None; 
+        state.upcoming_track = None;
+        
+        state.last_nav_time = None;
+        state.preview_target_id = None;
+        state.current_track_id = Some(track.id.clone());
+        state.is_buffering = true;
+        
+        if let Some(art_url) = &track.artwork_url {
+            state.playing_task = Some(fetch_playing_art(track.id.clone(), art_url.clone(), tx.clone()));
+        }
+        
+        let client_clone = state.client.clone();
+        let history_clone = state.play_history.clone();
+        let tx_rec = tx.clone();
+        
+        state.rec_task = Some(tokio::spawn(async move {
+            if let Ok(queue) = client_clone.fetch_watch_queue(&track_id).await {
+                let mut recs = Vec::new();
+                for item in queue {
+                    let vid = item.video_id; 
+                    if !history_clone.contains(&vid) {
+                        let artwork_url = item.thumbnails.into_iter().max_by_key(|t| t.width).map(|t| {
+                            let mut url = t.url;
+                            if url.contains("ggpht.com") || url.contains("googleusercontent.com") {
+                                if let Some(idx) = url.find('=') {
+                                    url.truncate(idx);
+                                }
+                                url.push_str("=w800-h800-l90-rj");
+                            }
+                            url
+                        });
+                        recs.push(SongResult {
+                            title: item.title,
+                            artist: item.artists.name,
+                            id: vid,
+                            artwork_url,
+                        });
+                    }
+                }
+                let _ = tx_rec.send(AppEvent::RecommendationsLoaded(recs)).await;
+            }
+        }));
+    }
 }
 
 #[tokio::main]
@@ -182,7 +319,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let config = load_config();
     let saved_state = load_saved_state();
     
-    // Initialize MusicClient exactly once
     let music_client = Arc::new(MusicClient::new().init().await.map_err(|e| e.to_string())?);
 
     let mpv = Mpv::new()?;
@@ -200,42 +336,66 @@ async fn main() -> Result<(), Box<dyn Error>> {
     mpv.set_property("audio-buffer", 0.2)?;
     let _ = mpv.set_property("volume", saved_state.volume);
 
-    let (tx, mut rx) = mpsc::channel::<AppEvent>(32);
+    let (tx, mut rx) = mpsc::channel::<AppEvent>(8);
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)));
-
-    let mut initial_msg = format!("SYS_STATUS: READY. [CONFIG LIMIT: {}] Press 'i' or 'Tab' to search, 'q' to quit.", config.search_limit);
-    let mut init_playing_task = None;
-
-    if let Some(track) = &saved_state.last_track {
-        let url = format!("https://www.youtube.com/watch?v={}", track.id);
-        if mpv.command("loadfile", &[&url, "replace"]).is_ok() {
-            let _ = mpv.set_property("pause", true);
-            initial_msg = format!("SYS_STATUS: RESTORED -> {} // {} (PAUSED)", track.title, track.artist);
-            init_playing_task = Some(fetch_playing_art(track.id.clone(), tx.clone()));
-        }
-    }
 
     let mut state = AppState {
         input_mode: false,
         input_text: String::new(),
         search_results: Vec::new(),
         cached_list_strings: Vec::new(),
-        status_msg: initial_msg,
+        status_msg: format!("SYS_STATUS: READY. [CONFIG LIMIT: {}] Press 'i' or 'Tab' to search, 'q' to quit.", config.search_limit),
         config,
         list_state: ListState::default(),
         mpv,
         saved_state,
         picker,
         client: music_client,
+        current_track_id: None,
         playing_art: None,
         preview_art: None,
-        playing_task: init_playing_task,
+        playing_task: None,
         preview_task: None,
+        search_task: None,
         last_nav_time: None,
         preview_target_id: None,
+        playback_position: 0.0,
+        playback_duration: 0.0,
+        is_buffering: false,
+        looping: false,
+        upcoming_track: None,
+        play_history: HashSet::new(),
+        play_history_queue: VecDeque::new(),
+        previous_tracks: Vec::new(),
+        rec_task: None,
     };
 
+    if let Some(track) = state.saved_state.last_track.clone() {
+        execute_play(&mut state, track, tx.clone(), false, true);
+        state.status_msg = format!("SYS_STATUS: RESTORED -> {} // {} (PAUSED)", state.saved_state.last_track.as_ref().unwrap().title, state.saved_state.last_track.as_ref().unwrap().artist);
+    }
+
     loop {
+        let is_idle = state.mpv.get_property::<bool>("idle-active").unwrap_or(false);
+
+        if state.is_buffering && !is_idle {
+            state.is_buffering = false;
+        }
+
+        if is_idle && !state.is_buffering && state.current_track_id.is_some() {
+            state.current_track_id = None;
+            
+            if state.looping {
+                if let Some(curr) = state.saved_state.last_track.clone() {
+                    execute_play(&mut state, curr, tx.clone(), true, false);
+                }
+            } else if let Some(next) = state.upcoming_track.clone() {
+                execute_play(&mut state, next, tx.clone(), false, false);
+            } else {
+                state.status_msg = String::from("SYS_STATUS: PLAYBACK ENDED");
+            }
+        }
+
         if let Some(nav_time) = state.last_nav_time {
             let elapsed = nav_time.elapsed();
             if elapsed >= Duration::from_secs(5) {
@@ -246,11 +406,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 state.last_nav_time = None;
                 state.preview_target_id = None;
             } else if elapsed >= Duration::from_millis(300) {
-                if let Some(id) = state.preview_target_id.take() {
-                    if let Some(task) = state.preview_task.take() {
-                        task.abort();
+                if let Some(id) = &state.preview_target_id {
+                    if state.preview_task.is_none() && state.preview_art.is_none() {
+                        if let Some(track) = state.search_results.iter().find(|t| &t.id == id) {
+                            if let Some(url) = &track.artwork_url {
+                                state.preview_task = Some(fetch_preview_art(id.clone(), url.clone(), tx.clone()));
+                            }
+                        }
                     }
-                    state.preview_task = Some(fetch_preview_art(id, tx.clone()));
                 }
             }
         }
@@ -260,7 +423,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 AppEvent::SearchCompleted(results) => {
                     state.search_results = results;
                     
-                    // Cache the formatting to avoid per-frame allocations
                     state.cached_list_strings = state.search_results.iter()
                         .map(|res| format!(" {} // {}", res.title, res.artist))
                         .collect();
@@ -283,29 +445,43 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         state.preview_art = None;
                         state.preview_target_id = None;
                     }
-                    state.status_msg = "SYS_STATUS: SEARCH COMPLETE. DATA RECEIVED.".to_string();
+                    state.status_msg = String::from("SYS_STATUS: SEARCH COMPLETE. DATA RECEIVED.");
                 }
                 AppEvent::SearchError(err) => {
                     state.status_msg = format!("SYS_ERR: {}", err);
                 }
                 AppEvent::PlayingArtLoaded(id, img) => {
-                    if let Some(track) = &state.saved_state.last_track {
-                        if track.id == id {
-                            state.playing_art = Some(state.picker.new_resize_protocol(img));
-                        }
+                    if Some(&id) == state.current_track_id.as_ref() {
+                        state.playing_art = Some(state.picker.new_resize_protocol(img));
                     }
                 }
                 AppEvent::PreviewArtLoaded(id, img) => {
-                    if let Some(idx) = state.list_state.selected() {
-                        if let Some(track) = state.search_results.get(idx) {
-                            if track.id == id {
-                                state.preview_art = Some(state.picker.new_resize_protocol(img));
-                            }
-                        }
+                    if Some(&id) == state.preview_target_id.as_ref() {
+                        state.preview_art = Some(state.picker.new_resize_protocol(img));
+                    }
+                }
+                AppEvent::RecommendationsLoaded(recs) => {
+                    if !recs.is_empty() {
+                        state.upcoming_track = Some(recs[0].clone());
+                        state.search_results = recs;
+                        state.cached_list_strings = state.search_results.iter()
+                            .map(|res| format!(" {} // {}", res.title, res.artist))
+                            .collect();
+                        state.list_state.select(Some(0));
+                        state.last_nav_time = Some(Instant::now());
+                        
+                        if let Some(task) = state.preview_task.take() { task.abort(); }
+                        state.preview_art = None;
+                        state.preview_target_id = Some(state.search_results[0].id.clone());
+                        
+                        state.status_msg = String::from("SYS_STATUS: RECOMMENDATIONS LOADED.");
                     }
                 }
             }
         }
+
+        state.playback_position = state.mpv.get_property::<f64>("time-pos").unwrap_or(0.0);
+        state.playback_duration = state.mpv.get_property::<f64>("duration").unwrap_or(0.0);
 
         terminal.draw(|f| ui(f, &mut state))?;
 
@@ -322,7 +498,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             let tx_clone = tx.clone();
                             let client_clone = state.client.clone();
                             
-                            // Abort preview processing during a new search
+                            if let Some(task) = state.search_task.take() {
+                                task.abort();
+                            }
                             if let Some(task) = state.preview_task.take() {
                                 task.abort();
                             }
@@ -330,7 +508,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             state.preview_target_id = None;
                             state.last_nav_time = None;
                             
-                            tokio::spawn(async move {
+                            state.search_task = Some(tokio::spawn(async move {
                                 match perform_search(client_clone, &query, limit).await {
                                     Ok(results) => {
                                         let _ = tx_clone.send(AppEvent::SearchCompleted(results)).await;
@@ -339,7 +517,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                         let _ = tx_clone.send(AppEvent::SearchError(e.to_string())).await;
                                     }
                                 }
-                            });
+                            }));
                         }
                         KeyCode::Char(c) => {
                             state.input_text.push(c);
@@ -349,40 +527,43 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         }
                         KeyCode::Esc => {
                             state.input_mode = false;
-                            state.status_msg = "SYS_STATUS: SEARCH ABORTED.".to_string();
+                            state.status_msg = String::from("SYS_STATUS: SEARCH ABORTED.");
                         }
                         KeyCode::Tab => {
                             state.input_mode = false;
-                            state.status_msg = "SYS_STATUS: RESULTS FOCUSED. Press 'Tab' or 'i' to search.".to_string();
+                            state.status_msg = String::from("SYS_STATUS: RESULTS FOCUSED. Press 'Tab' or 'i' to search.");
                         }
                         _ => {}
                     }
                 } else {
                     match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => break,
+                        KeyCode::Char('q') | KeyCode::Esc => {
+                            if let Some(t) = state.search_task.take() { t.abort(); }
+                            if let Some(t) = state.preview_task.take() { t.abort(); }
+                            if let Some(t) = state.playing_task.take() { t.abort(); }
+                            if let Some(t) = state.rec_task.take() { t.abort(); }
+                            state.playing_art = None;
+                            state.preview_art = None;
+                            break;
+                        }
                         KeyCode::Char('i') => {
                             state.input_mode = true;
-                            state.status_msg = "SYS_STATUS: INPUT MODE ACTIVE. TYPE QUERY...".to_string();
+                            state.status_msg = String::from("SYS_STATUS: INPUT MODE ACTIVE. TYPE QUERY...");
                         }
                         KeyCode::Tab => {
                             state.input_mode = true;
-                            state.status_msg = "SYS_STATUS: INPUT MODE ACTIVE. TYPE QUERY...".to_string();
+                            state.status_msg = String::from("SYS_STATUS: INPUT MODE ACTIVE. TYPE QUERY...");
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
                             if !state.search_results.is_empty() {
                                 let i = match state.list_state.selected() {
                                     Some(i) => {
-                                        if i >= state.search_results.len() - 1 {
-                                            0
-                                        } else {
-                                            i + 1
-                                        }
+                                        if i >= state.search_results.len() - 1 { 0 } else { i + 1 }
                                     }
                                     None => 0,
                                 };
                                 state.list_state.select(Some(i));
                                 
-                                // Cancel active preview fetch
                                 if let Some(task) = state.preview_task.take() {
                                     task.abort();
                                 }
@@ -398,17 +579,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             if !state.search_results.is_empty() {
                                 let i = match state.list_state.selected() {
                                     Some(i) => {
-                                        if i == 0 {
-                                            state.search_results.len() - 1
-                                        } else {
-                                            i - 1
-                                        }
+                                        if i == 0 { state.search_results.len() - 1 } else { i - 1 }
                                     }
                                     None => 0,
                                 };
                                 state.list_state.select(Some(i));
                                 
-                                // Cancel active preview fetch
                                 if let Some(task) = state.preview_task.take() {
                                     task.abort();
                                 }
@@ -422,32 +598,36 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         }
                         KeyCode::Enter => {
                             if let Some(i) = state.list_state.selected() {
-                                if let Some(track) = state.search_results.get(i) {
-                                    state.status_msg = format!("SYS_STATUS: BUFFERING -> {} // {}", track.title, track.artist);
-                                    let url = format!("https://www.youtube.com/watch?v={}", track.id);
-                                    if let Err(e) = state.mpv.command("loadfile", &[&url, "replace"]) {
-                                        state.status_msg = format!("SYS_ERR: PLAYBACK FAILED - {}", e);
-                                    } else {
-                                        let _ = state.mpv.set_property("pause", false);
-                                        state.saved_state.last_track = Some(track.clone());
-                                        save_state(&state.saved_state);
-                                        
-                                        // Hard reset of preview flow
-                                        if let Some(task) = state.preview_task.take() {
-                                            task.abort();
-                                        }
-                                        if let Some(task) = state.playing_task.take() {
-                                            task.abort();
-                                        }
-                                        state.preview_art = None;
-                                        state.last_nav_time = None;
-                                        state.preview_target_id = None;
-                                        
-                                        // Spawn single authoritative playing art fetch
-                                        state.playing_task = Some(fetch_playing_art(track.id.clone(), tx.clone()));
-                                    }
+                                if let Some(track) = state.search_results.get(i).cloned() {
+                                    execute_play(&mut state, track, tx.clone(), false, false);
                                 }
                             }
+                        }
+                        KeyCode::Char(c) if c == state.config.skip_track_bind => {
+                            if let Some(next) = state.upcoming_track.clone() {
+                                execute_play(&mut state, next, tx.clone(), false, false);
+                            } else {
+                                state.status_msg = String::from("SYS_STATUS: STILL CALCULATING NEXT TRACK... PLEASE WAIT.");
+                            }
+                        }
+                        KeyCode::Char(c) if c == state.config.set_next_bind => {
+                            if let Some(i) = state.list_state.selected() {
+                                if let Some(track) = state.search_results.get(i) {
+                                    state.upcoming_track = Some(track.clone());
+                                    state.status_msg = format!("SYS_STATUS: OVERRIDE - QUEUED '{}' NEXT.", track.title);
+                                }
+                            }
+                        }
+                        KeyCode::Char(c) if c == state.config.play_previous_bind => {
+                            if let Some(prev) = state.previous_tracks.pop() {
+                                execute_play(&mut state, prev, tx.clone(), true, false);
+                            } else {
+                                state.status_msg = String::from("SYS_STATUS: NO PREVIOUS TRACK AVAILABLE");
+                            }
+                        }
+                        KeyCode::Char(c) if c == state.config.loop_bind => {
+                            state.looping = !state.looping;
+                            state.status_msg = format!("SYS_STATUS: TRACK LOOP {}", if state.looping { "ENABLED" } else { "DISABLED" });
                         }
                         KeyCode::Char(c) if c == state.config.volume_up_bind => {
                             if let Ok(vol) = state.mpv.get_property::<f64>("volume") {
@@ -471,11 +651,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             if let Ok(paused) = state.mpv.get_property::<bool>("pause") {
                                 let _ = state.mpv.set_property("pause", !paused);
                                 state.status_msg = if !paused {
-                                    "SYS_STATUS: PLAYBACK PAUSED".to_string()
+                                    String::from("SYS_STATUS: PLAYBACK PAUSED")
                                 } else {
-                                    "SYS_STATUS: PLAYBACK RESUMED".to_string()
+                                    String::from("SYS_STATUS: PLAYBACK RESUMED")
                                 };
                             }
+                        }
+                        KeyCode::Char(c) if c == state.config.seek_forward_bind => {
+                            let _ = state.mpv.command("seek", &["10", "relative"]);
+                            state.status_msg = String::from("SYS_STATUS: SEEK FORWARD 10s");
+                        }
+                        KeyCode::Char(c) if c == state.config.seek_backward_bind => {
+                            let _ = state.mpv.command("seek", &["-10", "relative"]);
+                            state.status_msg = String::from("SYS_STATUS: SEEK BACKWARD 10s");
                         }
                         _ => {}
                     }
@@ -497,10 +685,22 @@ async fn perform_search(client: Arc<MusicClient>, query: &str, limit: usize) -> 
     let mut parsed_results = Vec::new();
     
     for song in songs.into_iter().take(limit) {
+        let artwork_url = song.thumbnails.into_iter().max_by_key(|t| t.width).map(|t| {
+            let mut url = t.url;
+            if url.contains("ggpht.com") || url.contains("googleusercontent.com") {
+                if let Some(idx) = url.find('=') {
+                    url.truncate(idx);
+                }
+                url.push_str("=w800-h800-l90-rj");
+            }
+            url
+        });
+        
         parsed_results.push(SongResult {
             title: song.name,
             artist: song.artist.name,
             id: song.video_id,
+            artwork_url,
         });
     }
     
@@ -508,7 +708,7 @@ async fn perform_search(client: Arc<MusicClient>, query: &str, limit: usize) -> 
 }
 
 fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
-    let size = f.size();
+    let size = f.area();
 
     let main_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -528,7 +728,8 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         .split(main_layout[1]);
 
     let header = Paragraph::new(" Mewsic (Rust Edition)")
-        .block(Block::default().borders(Borders::ALL));
+        .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+        .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::DarkGray)));
     f.render_widget(header, main_layout[0]);
 
     let left_layout = Layout::default()
@@ -541,41 +742,34 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
 
     let search_display = if state.input_mode {
         format!("> {}█", state.input_text)
+    } else if state.input_text.is_empty() {
+        String::from("> AWAITING QUERY... (Press 'i' or 'Tab')")
     } else {
-        if state.input_text.is_empty() {
-            "> AWAITING QUERY... (Press 'i' or 'Tab')".to_string()
-        } else {
-            format!("> {}", state.input_text)
-        }
+        format!("> {}", state.input_text)
     };
 
     let search_border_style = if state.input_mode {
-        Style::default().fg(Color::Green)
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
     } else {
-        Style::default()
+        Style::default().fg(Color::DarkGray)
     };
 
     let search_box = Paragraph::new(search_display)
         .block(Block::default().borders(Borders::ALL).title(" Search ").border_style(search_border_style));
     f.render_widget(search_box, left_layout[0]);
 
-    // Construct ListItems directly from the cached format strings
-    let list_items: Vec<ListItem> = state
-        .cached_list_strings
-        .iter()
-        .map(|s| ListItem::new(s.as_str()))
-        .collect();
-
     let results_border_style = if !state.input_mode {
-        Style::default().fg(Color::Green)
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
     } else {
-        Style::default()
+        Style::default().fg(Color::DarkGray)
     };
 
-    let results_list = List::new(list_items)
-        .block(Block::default().borders(Borders::ALL).title(" Results ").border_style(results_border_style))
-        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
-        .highlight_symbol(">> ");
+    let results_list = List::new(
+        state.cached_list_strings.iter().map(|s| ListItem::new(s.as_str()))
+    )
+    .block(Block::default().borders(Borders::ALL).title(" Results ").border_style(results_border_style))
+    .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD))
+    .highlight_symbol(">> ");
 
     f.render_stateful_widget(results_list, left_layout[1], &mut state.list_state);
 
@@ -594,35 +788,103 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
     };
 
     let right_pane_title = if is_preview { " Preview " } else { " Now Playing " };
-    let right_pane_block = Block::default().borders(Borders::ALL).title(right_pane_title);
+    let right_pane_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(right_pane_title);
     let right_inner_area = right_pane_block.inner(inner_layout[1]);
     f.render_widget(right_pane_block, inner_layout[1]);
 
     let right_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(8),
+            Constraint::Length(1),
+            Constraint::Length(6),
+            Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Min(0),
-            Constraint::Length(4),
         ])
         .split(right_inner_area);
 
+    let image_h_layout = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(16),
+            Constraint::Min(0),
+        ])
+        .split(right_layout[0]);
+
+    let image_box_area = image_h_layout[1];
+
     if let Some(protocol) = display_art {
         let image_widget = StatefulImage::new(None);
-        f.render_stateful_widget(image_widget, right_layout[0], protocol);
+        f.render_stateful_widget(image_widget, image_box_area, protocol);
     }
 
     let track_info = match display_track {
         Some(track) => {
             let label = if is_preview { "PREVIEW" } else { "NOW PLAYING" };
-            format!(" \n [{}]\n TITLE: {}\n ARTIST: {}", label, track.title, track.artist)
+            let mut lines = vec![
+                Line::from(Span::styled(format!("[{}]", label), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
+                Line::from(vec![
+                    Span::styled("TITLE: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(&track.title, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                ]),
+                Line::from(vec![
+                    Span::styled("ARTIST: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(&track.artist, Style::default().fg(Color::Gray)),
+                ]),
+            ];
+            
+            if !is_preview {
+                let next_txt = if state.looping {
+                    String::from("[ LOOPING CURRENT TRACK ]")
+                } else if let Some(up) = &state.upcoming_track {
+                    format!("[ UP NEXT ]\n{}", up.title)
+                } else {
+                    String::from("[ CALCULATING NEXT TRACK... ]")
+                };
+                lines.push(Line::from(""));
+                for l in next_txt.lines() {
+                    lines.push(Line::from(Span::styled(l.to_string(), Style::default().fg(Color::DarkGray))));
+                }
+            }
+            
+            lines
         }
-        None => " \n SYSTEM IDLE\n Awaiting track selection.".to_string(),
+        None => vec![
+            Line::from(Span::styled("SYSTEM IDLE", Style::default().fg(Color::DarkGray))),
+            Line::from(Span::styled("Awaiting track selection.", Style::default().fg(Color::DarkGray))),
+        ],
     };
 
-    let info_widget = Paragraph::new(track_info);
-    f.render_widget(info_widget, right_layout[1]);
+    let info_widget = Paragraph::new(track_info).alignment(Alignment::Center);
+    f.render_widget(info_widget, right_layout[2]);
 
-    let status_bar = Paragraph::new(state.status_msg.clone())
-        .block(Block::default().borders(Borders::ALL));
+    let pos = if is_preview { 0.0 } else { state.playback_position };
+    let dur = if is_preview { 0.0 } else { state.playback_duration };
+    
+    let ratio = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
+    
+    let pos_m = (pos / 60.0).floor() as u64;
+    let pos_s = (pos % 60.0).floor() as u64;
+    let dur_m = (dur / 60.0).floor() as u64;
+    let dur_s = (dur % 60.0).floor() as u64;
+    
+    let label = format!("{:02}:{:02} / {:02}:{:02}", pos_m, pos_s, dur_m, dur_s);
+    
+    let gauge = Gauge::default()
+        .block(Block::default())
+        .gauge_style(Style::default().fg(Color::Cyan).bg(Color::DarkGray))
+        .ratio(ratio)
+        .label(label);
+    
+    f.render_widget(gauge, right_layout[4]);
+
+    let status_bar = Paragraph::new(state.status_msg.as_str())
+        .style(Style::default().fg(Color::Yellow))
+        .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::DarkGray)));
     f.render_widget(status_bar, main_layout[2]);
 }
