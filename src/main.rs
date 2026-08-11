@@ -6,7 +6,7 @@ use crossterm::{
 use directories::ProjectDirs;
 use libmpv2::Mpv;
 use ratatui::{
-    backend::{Backend, CrosstermBackend},
+    backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
@@ -22,7 +22,7 @@ enum AppEvent {
     SearchError(String),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 struct SongResult {
     title: String,
     artist: String,
@@ -32,11 +32,34 @@ struct SongResult {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct AppConfig {
     pub search_limit: usize,
+    pub volume_up_bind: char,
+    pub volume_down_bind: char,
+    pub play_pause_bind: char,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self { search_limit: 12 }
+        Self {
+            search_limit: 12,
+            volume_up_bind: '=',
+            volume_down_bind: '-',
+            play_pause_bind: ' ',
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct SavedState {
+    pub volume: f64,
+    pub last_track: Option<SongResult>,
+}
+
+impl Default for SavedState {
+    fn default() -> Self {
+        Self {
+            volume: 100.0,
+            last_track: None,
+        }
     }
 }
 
@@ -48,6 +71,7 @@ struct AppState {
     config: AppConfig,
     list_state: ListState,
     mpv: Mpv,
+    saved_state: SavedState,
 }
 
 fn load_config() -> AppConfig {
@@ -72,6 +96,35 @@ fn load_config() -> AppConfig {
     AppConfig::default()
 }
 
+fn state_file_path() -> Option<PathBuf> {
+    ProjectDirs::from("com", "mewsic", "mewsic_rs")
+        .map(|proj_dirs| proj_dirs.data_local_dir().join("state.toml"))
+}
+
+fn load_saved_state() -> SavedState {
+    if let Some(path) = state_file_path() {
+        if path.exists() {
+            if let Ok(content) = fs::read_to_string(&path) {
+                if let Ok(state) = toml::from_str(&content) {
+                    return state;
+                }
+            }
+        }
+    }
+    SavedState::default()
+}
+
+fn save_state(state: &SavedState) {
+    if let Some(path) = state_file_path() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(content) = toml::to_string_pretty(state) {
+            let _ = fs::write(path, content);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     enable_raw_mode()?;
@@ -81,30 +134,42 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut terminal = Terminal::new(backend)?;
 
     let config = load_config();
+    let saved_state = load_saved_state();
 
     let mpv = Mpv::new()?;
-
     mpv.set_property("ytdl", true)?;
     mpv.set_property("ytdl-format", "bestaudio/best")?;
     mpv.set_property("video", false)?;
     mpv.set_property("vo", "null")?;
     mpv.set_property("hwdec", "no")?;
-
-    mpv.set_property("cache", "no")?; 
-    mpv.set_property("demuxer-max-bytes", 500_000_i64)?; 
+    mpv.set_property("idle", "yes")?;
+    mpv.set_property("cache", "yes")?;
+    mpv.set_property("demuxer-max-bytes", 1_000_000_i64)?;
     mpv.set_property("demuxer-max-back-bytes", 0_i64)?;
-    mpv.set_property("vd-lavc-threads", 1_i64)?; 
-    mpv.set_property("ad-lavc-threads", 1_i64)?; 
+    mpv.set_property("vd-lavc-threads", 1_i64)?;
+    mpv.set_property("ad-lavc-threads", 1_i64)?;
     mpv.set_property("audio-buffer", 0.2)?;
+    let _ = mpv.set_property("volume", saved_state.volume);
+
+    let mut initial_msg = format!("SYS_STATUS: READY. [CONFIG LIMIT: {}] Press 'i' or 'Tab' to search, 'q' to quit.", config.search_limit);
+
+    if let Some(track) = &saved_state.last_track {
+        let url = format!("https://www.youtube.com/watch?v={}", track.id);
+        if mpv.command("loadfile", &[&url, "replace"]).is_ok() {
+            let _ = mpv.set_property("pause", true);
+            initial_msg = format!("SYS_STATUS: RESTORED -> {} // {} (PAUSED)", track.title, track.artist);
+        }
+    }
 
     let mut state = AppState {
         input_mode: false,
         input_text: String::new(),
         search_results: Vec::new(),
-        status_msg: format!("SYS_STATUS: READY. [CONFIG LIMIT: {}] Press 'i' or 'Tab' to search, 'q' to quit.", config.search_limit),
+        status_msg: initial_msg,
         config,
         list_state: ListState::default(),
         mpv,
+        saved_state,
     };
 
     let (tx, mut rx) = mpsc::channel::<AppEvent>(32);
@@ -214,8 +279,38 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                         state.status_msg = format!("SYS_ERR: PLAYBACK FAILED - {}", e);
                                     } else {
                                         let _ = state.mpv.set_property("pause", false);
+                                        state.saved_state.last_track = Some(track.clone());
+                                        save_state(&state.saved_state);
                                     }
                                 }
+                            }
+                        }
+                        KeyCode::Char(c) if c == state.config.volume_up_bind => {
+                            if let Ok(vol) = state.mpv.get_property::<f64>("volume") {
+                                let new_vol = (vol + 10.0).clamp(0.0, 100.0);
+                                let _ = state.mpv.set_property("volume", new_vol);
+                                state.saved_state.volume = new_vol;
+                                save_state(&state.saved_state);
+                                state.status_msg = format!("SYS_STATUS: VOLUME INCREASED ({}%)", new_vol as i32);
+                            }
+                        }
+                        KeyCode::Char(c) if c == state.config.volume_down_bind => {
+                            if let Ok(vol) = state.mpv.get_property::<f64>("volume") {
+                                let new_vol = (vol - 10.0).clamp(0.0, 100.0);
+                                let _ = state.mpv.set_property("volume", new_vol);
+                                state.saved_state.volume = new_vol;
+                                save_state(&state.saved_state);
+                                state.status_msg = format!("SYS_STATUS: VOLUME DECREASED ({}%)", new_vol as i32);
+                            }
+                        }
+                        KeyCode::Char(c) if c == state.config.play_pause_bind => {
+                            if let Ok(paused) = state.mpv.get_property::<bool>("pause") {
+                                let _ = state.mpv.set_property("pause", !paused);
+                                state.status_msg = if !paused {
+                                    "SYS_STATUS: PLAYBACK PAUSED".to_string()
+                                } else {
+                                    "SYS_STATUS: PLAYBACK RESUMED".to_string()
+                                };
                             }
                         }
                         _ => {}
