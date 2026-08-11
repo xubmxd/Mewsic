@@ -4,6 +4,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use directories::ProjectDirs;
+use image::DynamicImage;
 use libmpv2::Mpv;
 use ratatui::{
     backend::CrosstermBackend,
@@ -12,14 +13,24 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
     Terminal,
 };
+use ratatui_image::{picker::Picker, protocol::StatefulProtocol, StatefulImage};
 use rs_ytmusic_api::MusicClient;
 use serde::{Deserialize, Serialize};
-use std::{error::Error, fs, io, path::PathBuf, time::Duration};
+use std::{
+    error::Error,
+    fs, io,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 enum AppEvent {
     SearchCompleted(Vec<SongResult>),
     SearchError(String),
+    PlayingArtLoaded(String, DynamicImage),
+    PreviewArtLoaded(String, DynamicImage),
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -67,11 +78,20 @@ struct AppState {
     input_mode: bool,
     input_text: String,
     search_results: Vec<SongResult>,
+    cached_list_strings: Vec<String>,
     status_msg: String,
     config: AppConfig,
     list_state: ListState,
     mpv: Mpv,
     saved_state: SavedState,
+    picker: Picker,
+    client: Arc<MusicClient>,
+    playing_art: Option<StatefulProtocol>,
+    preview_art: Option<StatefulProtocol>,
+    playing_task: Option<JoinHandle<()>>,
+    preview_task: Option<JoinHandle<()>>,
+    last_nav_time: Option<Instant>,
+    preview_target_id: Option<String>,
 }
 
 fn load_config() -> AppConfig {
@@ -125,6 +145,32 @@ fn save_state(state: &SavedState) {
     }
 }
 
+fn fetch_playing_art(track_id: String, tx: mpsc::Sender<AppEvent>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let url = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track_id);
+        if let Ok(resp) = reqwest::get(&url).await {
+            if let Ok(bytes) = resp.bytes().await {
+                if let Ok(img) = image::load_from_memory(&bytes) {
+                    let _ = tx.send(AppEvent::PlayingArtLoaded(track_id, img)).await;
+                }
+            }
+        }
+    })
+}
+
+fn fetch_preview_art(track_id: String, tx: mpsc::Sender<AppEvent>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let url = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", track_id);
+        if let Ok(resp) = reqwest::get(&url).await {
+            if let Ok(bytes) = resp.bytes().await {
+                if let Ok(img) = image::load_from_memory(&bytes) {
+                    let _ = tx.send(AppEvent::PreviewArtLoaded(track_id, img)).await;
+                }
+            }
+        }
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     enable_raw_mode()?;
@@ -135,6 +181,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let config = load_config();
     let saved_state = load_saved_state();
+    
+    // Initialize MusicClient exactly once
+    let music_client = Arc::new(MusicClient::new().init().await.map_err(|e| e.to_string())?);
 
     let mpv = Mpv::new()?;
     mpv.set_property("ytdl", true)?;
@@ -151,13 +200,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     mpv.set_property("audio-buffer", 0.2)?;
     let _ = mpv.set_property("volume", saved_state.volume);
 
+    let (tx, mut rx) = mpsc::channel::<AppEvent>(32);
+    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)));
+
     let mut initial_msg = format!("SYS_STATUS: READY. [CONFIG LIMIT: {}] Press 'i' or 'Tab' to search, 'q' to quit.", config.search_limit);
+    let mut init_playing_task = None;
 
     if let Some(track) = &saved_state.last_track {
         let url = format!("https://www.youtube.com/watch?v={}", track.id);
         if mpv.command("loadfile", &[&url, "replace"]).is_ok() {
             let _ = mpv.set_property("pause", true);
             initial_msg = format!("SYS_STATUS: RESTORED -> {} // {} (PAUSED)", track.title, track.artist);
+            init_playing_task = Some(fetch_playing_art(track.id.clone(), tx.clone()));
         }
     }
 
@@ -165,25 +219,90 @@ async fn main() -> Result<(), Box<dyn Error>> {
         input_mode: false,
         input_text: String::new(),
         search_results: Vec::new(),
+        cached_list_strings: Vec::new(),
         status_msg: initial_msg,
         config,
         list_state: ListState::default(),
         mpv,
         saved_state,
+        picker,
+        client: music_client,
+        playing_art: None,
+        preview_art: None,
+        playing_task: init_playing_task,
+        preview_task: None,
+        last_nav_time: None,
+        preview_target_id: None,
     };
 
-    let (tx, mut rx) = mpsc::channel::<AppEvent>(32);
-
     loop {
+        if let Some(nav_time) = state.last_nav_time {
+            let elapsed = nav_time.elapsed();
+            if elapsed >= Duration::from_secs(5) {
+                if let Some(task) = state.preview_task.take() {
+                    task.abort();
+                }
+                state.preview_art = None;
+                state.last_nav_time = None;
+                state.preview_target_id = None;
+            } else if elapsed >= Duration::from_millis(300) {
+                if let Some(id) = state.preview_target_id.take() {
+                    if let Some(task) = state.preview_task.take() {
+                        task.abort();
+                    }
+                    state.preview_task = Some(fetch_preview_art(id, tx.clone()));
+                }
+            }
+        }
+
         while let Ok(event) = rx.try_recv() {
             match event {
                 AppEvent::SearchCompleted(results) => {
                     state.search_results = results;
-                    state.list_state.select(if state.search_results.is_empty() { None } else { Some(0) });
+                    
+                    // Cache the formatting to avoid per-frame allocations
+                    state.cached_list_strings = state.search_results.iter()
+                        .map(|res| format!(" {} // {}", res.title, res.artist))
+                        .collect();
+
+                    if !state.search_results.is_empty() {
+                        state.list_state.select(Some(0));
+                        state.last_nav_time = Some(Instant::now());
+                        
+                        if let Some(task) = state.preview_task.take() {
+                            task.abort();
+                        }
+                        state.preview_art = None;
+                        state.preview_target_id = Some(state.search_results[0].id.clone());
+                    } else {
+                        state.list_state.select(None);
+                        state.last_nav_time = None;
+                        if let Some(task) = state.preview_task.take() {
+                            task.abort();
+                        }
+                        state.preview_art = None;
+                        state.preview_target_id = None;
+                    }
                     state.status_msg = "SYS_STATUS: SEARCH COMPLETE. DATA RECEIVED.".to_string();
                 }
                 AppEvent::SearchError(err) => {
                     state.status_msg = format!("SYS_ERR: {}", err);
+                }
+                AppEvent::PlayingArtLoaded(id, img) => {
+                    if let Some(track) = &state.saved_state.last_track {
+                        if track.id == id {
+                            state.playing_art = Some(state.picker.new_resize_protocol(img));
+                        }
+                    }
+                }
+                AppEvent::PreviewArtLoaded(id, img) => {
+                    if let Some(idx) = state.list_state.selected() {
+                        if let Some(track) = state.search_results.get(idx) {
+                            if track.id == id {
+                                state.preview_art = Some(state.picker.new_resize_protocol(img));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -201,9 +320,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             let query = state.input_text.clone();
                             let limit = state.config.search_limit;
                             let tx_clone = tx.clone();
+                            let client_clone = state.client.clone();
+                            
+                            // Abort preview processing during a new search
+                            if let Some(task) = state.preview_task.take() {
+                                task.abort();
+                            }
+                            state.preview_art = None;
+                            state.preview_target_id = None;
+                            state.last_nav_time = None;
                             
                             tokio::spawn(async move {
-                                match perform_search(&query, limit).await {
+                                match perform_search(client_clone, &query, limit).await {
                                     Ok(results) => {
                                         let _ = tx_clone.send(AppEvent::SearchCompleted(results)).await;
                                     }
@@ -253,6 +381,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     None => 0,
                                 };
                                 state.list_state.select(Some(i));
+                                
+                                // Cancel active preview fetch
+                                if let Some(task) = state.preview_task.take() {
+                                    task.abort();
+                                }
+                                state.preview_art = None;
+                                state.last_nav_time = Some(Instant::now());
+                                
+                                if let Some(track) = state.search_results.get(i) {
+                                    state.preview_target_id = Some(track.id.clone());
+                                }
                             }
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
@@ -268,6 +407,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     None => 0,
                                 };
                                 state.list_state.select(Some(i));
+                                
+                                // Cancel active preview fetch
+                                if let Some(task) = state.preview_task.take() {
+                                    task.abort();
+                                }
+                                state.preview_art = None;
+                                state.last_nav_time = Some(Instant::now());
+                                
+                                if let Some(track) = state.search_results.get(i) {
+                                    state.preview_target_id = Some(track.id.clone());
+                                }
                             }
                         }
                         KeyCode::Enter => {
@@ -281,6 +431,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                         let _ = state.mpv.set_property("pause", false);
                                         state.saved_state.last_track = Some(track.clone());
                                         save_state(&state.saved_state);
+                                        
+                                        // Hard reset of preview flow
+                                        if let Some(task) = state.preview_task.take() {
+                                            task.abort();
+                                        }
+                                        if let Some(task) = state.playing_task.take() {
+                                            task.abort();
+                                        }
+                                        state.preview_art = None;
+                                        state.last_nav_time = None;
+                                        state.preview_target_id = None;
+                                        
+                                        // Spawn single authoritative playing art fetch
+                                        state.playing_task = Some(fetch_playing_art(track.id.clone(), tx.clone()));
                                     }
                                 }
                             }
@@ -327,9 +491,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn perform_search(query: &str, limit: usize) -> Result<Vec<SongResult>, Box<dyn Error + Send + Sync>> {
-    let client = MusicClient::new().init().await.map_err(|e| e.to_string())?;
-    
+async fn perform_search(client: Arc<MusicClient>, query: &str, limit: usize) -> Result<Vec<SongResult>, Box<dyn Error + Send + Sync>> {
     let songs = client.find_songs(query).await.map_err(|e| e.to_string())?;
     
     let mut parsed_results = Vec::new();
@@ -397,10 +559,11 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         .block(Block::default().borders(Borders::ALL).title(" Search ").border_style(search_border_style));
     f.render_widget(search_box, left_layout[0]);
 
+    // Construct ListItems directly from the cached format strings
     let list_items: Vec<ListItem> = state
-        .search_results
+        .cached_list_strings
         .iter()
-        .map(|res| ListItem::new(format!(" {} // {}", res.title, res.artist)))
+        .map(|s| ListItem::new(s.as_str()))
         .collect();
 
     let results_border_style = if !state.input_mode {
@@ -416,9 +579,48 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
 
     f.render_stateful_widget(results_list, left_layout[1], &mut state.list_state);
 
-    let right_pane = Paragraph::new("SYSTEM IDLE\n\nAwaiting track selection.")
-        .block(Block::default().borders(Borders::ALL).title(" Dashboard "));
-    f.render_widget(right_pane, inner_layout[1]);
+    let (display_art, display_track, is_preview) = if state.last_nav_time.is_some() {
+        if let Some(idx) = state.list_state.selected() {
+            if let Some(track) = state.search_results.get(idx) {
+                (state.preview_art.as_mut(), Some(track), true)
+            } else {
+                (state.playing_art.as_mut(), state.saved_state.last_track.as_ref(), false)
+            }
+        } else {
+            (state.playing_art.as_mut(), state.saved_state.last_track.as_ref(), false)
+        }
+    } else {
+        (state.playing_art.as_mut(), state.saved_state.last_track.as_ref(), false)
+    };
+
+    let right_pane_title = if is_preview { " Preview " } else { " Now Playing " };
+    let right_pane_block = Block::default().borders(Borders::ALL).title(right_pane_title);
+    let right_inner_area = right_pane_block.inner(inner_layout[1]);
+    f.render_widget(right_pane_block, inner_layout[1]);
+
+    let right_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(4),
+        ])
+        .split(right_inner_area);
+
+    if let Some(protocol) = display_art {
+        let image_widget = StatefulImage::new(None);
+        f.render_stateful_widget(image_widget, right_layout[0], protocol);
+    }
+
+    let track_info = match display_track {
+        Some(track) => {
+            let label = if is_preview { "PREVIEW" } else { "NOW PLAYING" };
+            format!(" \n [{}]\n TITLE: {}\n ARTIST: {}", label, track.title, track.artist)
+        }
+        None => " \n SYSTEM IDLE\n Awaiting track selection.".to_string(),
+    };
+
+    let info_widget = Paragraph::new(track_info);
+    f.render_widget(info_widget, right_layout[1]);
 
     let status_bar = Paragraph::new(state.status_msg.clone())
         .block(Block::default().borders(Borders::ALL));
