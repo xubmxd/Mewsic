@@ -1,7 +1,7 @@
 use crossterm::{
     event::{self, Event, KeyCode},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle}, 
 };
 use directories::ProjectDirs;
 use image::DynamicImage;
@@ -377,7 +377,7 @@ fn execute_play(
 async fn main() -> Result<(), Box<dyn Error>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, SetTitle("Mewsic"))?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -394,7 +394,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     mpv.set_property("hwdec", "no")?;
     mpv.set_property("idle", "yes")?;
     mpv.set_property("cache", "yes")?;
-    mpv.set_property("demuxer-max-bytes", 1_000_000_i64)?;
+    mpv.set_property("demuxer-max-bytes", 10_000_000_i64)?;
+    mpv.set_property("demuxer-readahead-secs", 10.0)?;
     mpv.set_property("demuxer-max-back-bytes", 0_i64)?;
     mpv.set_property("vd-lavc-threads", 1_i64)?;
     mpv.set_property("ad-lavc-threads", 1_i64)?;
@@ -462,13 +463,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
         }
 
+        let eof_reached = state.mpv.get_property::<bool>("eof-reached").unwrap_or(false);
         let is_idle = state.mpv.get_property::<bool>("idle-active").unwrap_or(false);
 
         if state.is_buffering && !is_idle {
             state.is_buffering = false;
         }
 
-        if is_idle && !state.is_buffering && state.current_track_id.is_some() {
+        if eof_reached && state.current_track_id.is_some() {
             state.current_track_id = None;
             
             if state.looping {
@@ -480,6 +482,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             } else {
                 state.status_msg = String::from("SYS_STATUS: PLAYBACK ENDED");
             }
+        } else if is_idle && !state.is_buffering && state.current_track_id.is_some() {
+            state.current_track_id = None;
+            state.status_msg = String::from("SYS_ERR: PLAYBACK FAILED OR STREAM UNREADABLE");
         }
 
         if let Some(nav_time) = state.last_nav_time {
