@@ -11,7 +11,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Gauge, List, ListItem, ListState, Paragraph},
+    widgets::{Block, BorderType, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap},
     Terminal,
 };
 use ratatui_image::{picker::Picker, protocol::StatefulProtocol, Resize, StatefulImage};
@@ -234,7 +234,7 @@ fn save_state(state: &SavedState) {
     }
 }
 
-fn process_artwork(img: DynamicImage) -> DynamicImage {
+fn process_artwork(mut img: DynamicImage) -> DynamicImage {
     let w = img.width();
     let h = img.height();
     if w == h {
@@ -814,7 +814,7 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         ])
         .split(main_layout[1]);
 
-    let header = Paragraph::new("  Mewsic")
+    let header = Paragraph::new(" Mewsic")
         .alignment(Alignment::Center)
         .style(Style::default().fg(state.theme.accent).add_modifier(Modifier::BOLD))
         .block(Block::default()
@@ -1037,6 +1037,11 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
 
     let info_widget = Paragraph::new(track_info).alignment(Alignment::Center);
     f.render_widget(info_widget, right_layout[3]);
+
+    let volume_label = format!("VOL: {}%", state.saved_state.volume as i32);
+    let volume_widget = Paragraph::new(Span::styled(volume_label, Style::default().fg(state.theme.primary).add_modifier(Modifier::BOLD)))
+        .alignment(Alignment::Center);
+    f.render_widget(volume_widget, right_layout[4]);
 
     let pos = if is_preview { 0.0 } else { state.playback_position };
     let dur = if is_preview { 0.0 } else { state.playback_duration };
