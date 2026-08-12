@@ -11,7 +11,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph},
+    widgets::{Block, BorderType, Borders, Gauge, List, ListItem, ListState, Paragraph},
     Terminal,
 };
 use ratatui_image::{picker::Picker, protocol::StatefulProtocol, Resize, StatefulImage};
@@ -23,7 +23,7 @@ use std::{
     fs, io,
     path::PathBuf,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -91,6 +91,64 @@ impl Default for SavedState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AppTheme {
+    background: Color,
+    foreground: Color,
+    primary: Color,
+    accent: Color,
+}
+
+impl Default for AppTheme {
+    fn default() -> Self {
+        Self {
+            background: Color::Reset,
+            foreground: Color::White,
+            primary: Color::Cyan,
+            accent: Color::Yellow,
+        }
+    }
+}
+
+fn hex_to_rgb(hex: &str) -> Option<Color> {
+    if hex.len() == 7 && hex.starts_with('#') {
+        let r = u8::from_str_radix(&hex[1..3], 16).ok()?;
+        let g = u8::from_str_radix(&hex[3..5], 16).ok()?;
+        let b = u8::from_str_radix(&hex[5..7], 16).ok()?;
+        Some(Color::Rgb(r, g, b))
+    } else {
+        None
+    }
+}
+
+fn extract_color(json: &str, key: &str) -> Option<Color> {
+    let search_key = format!("\"{}\": \"#", key);
+    let start = json.find(&search_key)? + search_key.len() - 1;
+    let end = start + 7;
+    if end <= json.len() {
+        hex_to_rgb(&json[start..end])
+    } else {
+        None
+    }
+}
+
+fn load_pywal_theme() -> Option<(AppTheme, SystemTime)> {
+    let home = std::env::var("HOME").ok()?;
+    let wal_path = PathBuf::from(home).join(".cache/wal/colors.json");
+    
+    let metadata = fs::metadata(&wal_path).ok()?;
+    let mtime = metadata.modified().ok()?;
+    
+    let content = fs::read_to_string(&wal_path).ok()?;
+    
+    let background = Color::Reset;
+    let foreground = extract_color(&content, "foreground").unwrap_or(Color::White);
+    let primary = extract_color(&content, "color2").unwrap_or(Color::Cyan);
+    let accent = extract_color(&content, "color6").unwrap_or(Color::Yellow);
+    
+    Some((AppTheme { background, foreground, primary, accent }, mtime))
+}
+
 struct AppState {
     input_mode: bool,
     input_text: String,
@@ -120,6 +178,9 @@ struct AppState {
     play_history_queue: VecDeque<String>,
     previous_tracks: Vec<SongResult>,
     rec_task: Option<JoinHandle<()>>,
+    theme: AppTheme,
+    wal_mtime: Option<SystemTime>,
+    last_theme_check: Instant,
 }
 
 fn load_config() -> AppConfig {
@@ -342,6 +403,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let (tx, mut rx) = mpsc::channel::<AppEvent>(8);
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)));
+    
+    let mut initial_theme = AppTheme::default();
+    let mut initial_mtime = None;
+    if let Some((theme, mtime)) = load_pywal_theme() {
+        initial_theme = theme;
+        initial_mtime = Some(mtime);
+    }
 
     let mut state = AppState {
         input_mode: false,
@@ -372,6 +440,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         play_history_queue: VecDeque::new(),
         previous_tracks: Vec::new(),
         rec_task: None,
+        theme: initial_theme,
+        wal_mtime: initial_mtime,
+        last_theme_check: Instant::now(),
     };
 
     if let Some(track) = state.saved_state.last_track.clone() {
@@ -380,6 +451,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     loop {
+        if state.last_theme_check.elapsed() >= Duration::from_secs(2) {
+            state.last_theme_check = Instant::now();
+            if let Some((new_theme, new_mtime)) = load_pywal_theme() {
+                if Some(new_mtime) != state.wal_mtime {
+                    state.theme = new_theme;
+                    state.wal_mtime = Some(new_mtime);
+                    state.status_msg = String::from("SYS_STATUS: PYWAL THEME SYNCED");
+                }
+            }
+        }
+
         let is_idle = state.mpv.get_property::<bool>("idle-active").unwrap_or(false);
 
         if state.is_buffering && !is_idle {
@@ -472,10 +554,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             .map(|res| format!(" {} // {}", res.title, res.artist))
                             .collect();
                         
-                        // Select the first item so we don't lose keyboard context
                         state.list_state.select(Some(0));
-                        
-                        // Explicitly clear nav time so the 300ms preview timer does not start!
                         state.last_nav_time = None; 
                         state.preview_target_id = None;
                         
@@ -730,14 +809,18 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
     let inner_layout = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(50),
-            Constraint::Percentage(50),
+            Constraint::Percentage(70),
+            Constraint::Percentage(30),
         ])
         .split(main_layout[1]);
 
-    let header = Paragraph::new(" Mewsic (Rust Edition)")
-        .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
-        .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::DarkGray)));
+    let header = Paragraph::new("  Mewsic")
+        .alignment(Alignment::Center)
+        .style(Style::default().fg(state.theme.accent).add_modifier(Modifier::BOLD))
+        .block(Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Double)
+            .border_style(Style::default().fg(state.theme.primary)));
     f.render_widget(header, main_layout[0]);
 
     let left_layout = Layout::default()
@@ -757,26 +840,38 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
     };
 
     let search_border_style = if state.input_mode {
-        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        Style::default().fg(state.theme.accent).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(state.theme.primary)
     };
 
     let search_box = Paragraph::new(search_display)
-        .block(Block::default().borders(Borders::ALL).title(" Search ").border_style(search_border_style));
+        .style(Style::default().fg(state.theme.foreground))
+        .block(Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(" Search ")
+            .title_alignment(Alignment::Center)
+            .border_style(search_border_style));
     f.render_widget(search_box, left_layout[0]);
 
     let results_border_style = if !state.input_mode {
-        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        Style::default().fg(state.theme.accent).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(state.theme.primary)
     };
 
     let results_list = List::new(
         state.cached_list_strings.iter().map(|s| ListItem::new(s.as_str()))
     )
-    .block(Block::default().borders(Borders::ALL).title(" Results ").border_style(results_border_style))
-    .highlight_style(Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD))
+    .block(Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(" Results ")
+        .title_alignment(Alignment::Center)
+        .border_style(results_border_style))
+    .style(Style::default().fg(state.theme.foreground))
+    .highlight_style(Style::default().fg(state.theme.background).bg(state.theme.primary).add_modifier(Modifier::BOLD))
     .highlight_symbol(">> ");
 
     f.render_stateful_widget(results_list, left_layout[1], &mut state.list_state);
@@ -798,20 +893,22 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
     let right_pane_title = if is_preview { " Preview " } else { " Now Playing " };
     let right_pane_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(right_pane_title);
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.primary))
+        .title(right_pane_title)
+        .title_alignment(Alignment::Center);
     let right_inner_area = right_pane_block.inner(inner_layout[1]);
     f.render_widget(right_pane_block, inner_layout[1]);
 
     let right_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(0),      // Flex space at the top to push everything down
-            Constraint::Length(8),   // Album art height
-            Constraint::Length(1),   // Spacer
-            Constraint::Length(6),   // Info text
-            Constraint::Length(1),   // Spacer
-            Constraint::Length(1),   // Gauge
+            Constraint::Min(0),
+            Constraint::Length(10),
+            Constraint::Length(1),
+            Constraint::Length(6),
+            Constraint::Length(1),
+            Constraint::Length(1),
         ])
         .split(right_inner_area);
 
@@ -819,30 +916,41 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Min(0),
-            Constraint::Length(16),
+            Constraint::Length(18),
             Constraint::Min(0),
         ])
         .split(right_layout[1]);
 
     let image_box_area = image_h_layout[1];
 
+    let image_outer_area = image_h_layout[1];
+
+    let art_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.primary));
+    
+    let art_inner_area = art_block.inner(image_outer_area);
+    
+    f.render_widget(art_block, image_outer_area);
+
     if let Some(protocol) = display_art {
         let image_widget = StatefulImage::new(None).resize(Resize::Fit(None));
-        f.render_stateful_widget(image_widget, image_box_area, protocol);
+        f.render_stateful_widget(image_widget, art_inner_area, protocol);
     }
 
     let track_info = match display_track {
         Some(track) => {
             let label = if is_preview { "PREVIEW" } else { "NOW PLAYING" };
             let mut lines = vec![
-                Line::from(Span::styled(format!("[{}]", label), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
+                Line::from(Span::styled(format!("[{}]", label), Style::default().fg(state.theme.accent).add_modifier(Modifier::BOLD))),
                 Line::from(vec![
-                    Span::styled("TITLE: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(&track.title, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                    Span::styled("TITLE: ", Style::default().fg(state.theme.primary)),
+                    Span::styled(&track.title, Style::default().fg(state.theme.foreground).add_modifier(Modifier::BOLD)),
                 ]),
                 Line::from(vec![
-                    Span::styled("ARTIST: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(&track.artist, Style::default().fg(Color::Gray)),
+                    Span::styled("ARTIST: ", Style::default().fg(state.theme.primary)),
+                    Span::styled(&track.artist, Style::default().fg(state.theme.foreground)),
                 ]),
             ];
             
@@ -856,15 +964,15 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
                 };
                 lines.push(Line::from(""));
                 for l in next_txt.lines() {
-                    lines.push(Line::from(Span::styled(l.to_string(), Style::default().fg(Color::DarkGray))));
+                    lines.push(Line::from(Span::styled(l.to_string(), Style::default().fg(state.theme.primary))));
                 }
             }
             
             lines
         }
         None => vec![
-            Line::from(Span::styled("SYSTEM IDLE", Style::default().fg(Color::DarkGray))),
-            Line::from(Span::styled("Awaiting track selection.", Style::default().fg(Color::DarkGray))),
+            Line::from(Span::styled("SYSTEM IDLE", Style::default().fg(state.theme.primary))),
+            Line::from(Span::styled("Awaiting track selection.", Style::default().fg(state.theme.primary))),
         ],
     };
 
@@ -885,14 +993,16 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
     
     let gauge = Gauge::default()
         .block(Block::default())
-        .gauge_style(Style::default().fg(Color::Cyan).bg(Color::DarkGray))
+        .gauge_style(Style::default().fg(state.theme.primary).bg(Color::Reset))
         .ratio(ratio)
-        .label(label);
+        .label(Span::styled(label, Style::default().fg(state.theme.foreground)));
     
     f.render_widget(gauge, right_layout[5]);
 
     let status_bar = Paragraph::new(state.status_msg.as_str())
-        .style(Style::default().fg(Color::Yellow))
-        .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::DarkGray)));
+        .style(Style::default().fg(state.theme.accent))
+        .block(Block::default().borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(state.theme.primary)));
     f.render_widget(status_bar, main_layout[2]);
 }
