@@ -809,8 +809,8 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
     let inner_layout = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(70),
-            Constraint::Percentage(30),
+            Constraint::Percentage(60),
+            Constraint::Percentage(40),
         ])
         .split(main_layout[1]);
 
@@ -861,18 +861,42 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         Style::default().fg(state.theme.primary)
     };
 
-    let results_list = List::new(
-        state.cached_list_strings.iter().map(|s| ListItem::new(s.as_str()))
-    )
-    .block(Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .title(" Results ")
-        .title_alignment(Alignment::Center)
-        .border_style(results_border_style))
-    .style(Style::default().fg(state.theme.foreground))
-    .highlight_style(Style::default().fg(state.theme.background).bg(state.theme.primary).add_modifier(Modifier::BOLD))
-    .highlight_symbol(">> ");
+    let left_pane_width = (size.width * 60 / 100).saturating_sub(6) as usize; 
+
+    let list_items: Vec<ListItem> = state.cached_list_strings.iter().map(|s| {
+        let mut lines = Vec::new();
+        let mut current_line = String::new();
+        
+        for word in s.split_whitespace() {
+            if current_line.len() + word.len() + 1 > left_pane_width {
+                if !current_line.is_empty() {
+                    lines.push(Line::from(current_line.clone()));
+                    current_line.clear();
+                    current_line.push_str("    "); 
+                }
+            }
+            if !current_line.is_empty() && current_line != "    " {
+                current_line.push(' ');
+            }
+            current_line.push_str(word);
+        }
+        if !current_line.is_empty() {
+            lines.push(Line::from(current_line));
+        }
+        
+        ListItem::new(lines)
+    }).collect();
+
+    let results_list = List::new(list_items)
+        .block(Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(" Results ")
+            .title_alignment(Alignment::Center)
+            .border_style(results_border_style))
+        .style(Style::default().fg(state.theme.foreground))
+        .highlight_style(Style::default().fg(state.theme.background).bg(state.theme.primary).add_modifier(Modifier::BOLD))
+        .highlight_symbol(">> ");
 
     f.render_stateful_widget(results_list, left_layout[1], &mut state.list_state);
 
@@ -904,9 +928,9 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(0),
-            Constraint::Length(10),
+            Constraint::Length(9),
             Constraint::Length(1),
-            Constraint::Length(6),
+            Constraint::Length(8),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
@@ -921,50 +945,85 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         ])
         .split(right_layout[1]);
 
-    let image_box_area = image_h_layout[1];
-
-    let image_outer_area = image_h_layout[1];
+    let art_outer_area = image_h_layout[1];
 
     let art_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(state.theme.primary));
-    
-    let art_inner_area = art_block.inner(image_outer_area);
-    
-    f.render_widget(art_block, image_outer_area);
+
+    let art_inner_area = art_block.inner(art_outer_area);
+    f.render_widget(art_block, art_outer_area);
 
     if let Some(protocol) = display_art {
         let image_widget = StatefulImage::new(None).resize(Resize::Fit(None));
         f.render_stateful_widget(image_widget, art_inner_area, protocol);
     }
 
+    let right_text_width = (right_layout[3].width.saturating_sub(4) as usize).max(10);
+
+    let wrap_title = |prefix: &str, text: &str, p_style: Style, t_style: Style| -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        let mut current_line = String::new();
+        let mut is_first_line = true;
+        
+        current_line.push_str(prefix);
+        
+        for word in text.split_whitespace() {
+            if current_line.chars().count() + word.chars().count() + 1 > right_text_width {
+                if current_line.chars().count() > prefix.chars().count() || !is_first_line {
+                    if is_first_line {
+                        let text_part = &current_line[prefix.len()..];
+                        lines.push(Line::from(vec![
+                            Span::styled(prefix.to_string(), p_style),
+                            Span::styled(text_part.to_string(), t_style),
+                        ]));
+                        is_first_line = false;
+                    } else {
+                        lines.push(Line::from(Span::styled(current_line.clone(), t_style)));
+                    }
+                    current_line.clear();
+                }
+            }
+            if !current_line.is_empty() && current_line != prefix {
+                current_line.push(' ');
+            }
+            current_line.push_str(word);
+        }
+        
+        if !current_line.is_empty() {
+            if is_first_line {
+                let text_part = &current_line[prefix.len()..];
+                lines.push(Line::from(vec![
+                    Span::styled(prefix.to_string(), p_style),
+                    Span::styled(text_part.to_string(), t_style),
+                ]));
+            } else {
+                lines.push(Line::from(Span::styled(current_line, t_style)));
+            }
+        }
+        lines
+    };
+
     let track_info = match display_track {
         Some(track) => {
             let label = if is_preview { "PREVIEW" } else { "NOW PLAYING" };
             let mut lines = vec![
                 Line::from(Span::styled(format!("[{}]", label), Style::default().fg(state.theme.accent).add_modifier(Modifier::BOLD))),
-                Line::from(vec![
-                    Span::styled("TITLE: ", Style::default().fg(state.theme.primary)),
-                    Span::styled(&track.title, Style::default().fg(state.theme.foreground).add_modifier(Modifier::BOLD)),
-                ]),
-                Line::from(vec![
-                    Span::styled("ARTIST: ", Style::default().fg(state.theme.primary)),
-                    Span::styled(&track.artist, Style::default().fg(state.theme.foreground)),
-                ]),
             ];
             
+            lines.extend(wrap_title("TITLE: ", &track.title, Style::default().fg(state.theme.primary), Style::default().fg(state.theme.foreground).add_modifier(Modifier::BOLD)));
+            lines.extend(wrap_title("ARTIST: ", &track.artist, Style::default().fg(state.theme.primary), Style::default().fg(state.theme.foreground)));
+            
             if !is_preview {
-                let next_txt = if state.looping {
-                    String::from("[ LOOPING CURRENT TRACK ]")
-                } else if let Some(up) = &state.upcoming_track {
-                    format!("[ UP NEXT ]\n{}", up.title)
-                } else {
-                    String::from("[ CALCULATING NEXT TRACK... ]")
-                };
                 lines.push(Line::from(""));
-                for l in next_txt.lines() {
-                    lines.push(Line::from(Span::styled(l.to_string(), Style::default().fg(state.theme.primary))));
+                if state.looping {
+                    lines.push(Line::from(Span::styled("[ LOOPING CURRENT TRACK ]", Style::default().fg(state.theme.primary))));
+                } else if let Some(up) = &state.upcoming_track {
+                    lines.push(Line::from(Span::styled("[ UP NEXT ]", Style::default().fg(state.theme.primary))));
+                    lines.extend(wrap_title("", &up.title, Style::default(), Style::default().fg(state.theme.primary)));
+                } else {
+                    lines.push(Line::from(Span::styled("[ CALCULATING NEXT TRACK... ]", Style::default().fg(state.theme.primary))));
                 }
             }
             
@@ -1001,8 +1060,9 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
 
     let status_bar = Paragraph::new(state.status_msg.as_str())
         .style(Style::default().fg(state.theme.accent))
-        .block(Block::default().borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(state.theme.primary)));
+        .block(Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(state.theme.primary)));
     f.render_widget(status_bar, main_layout[2]);
 }
