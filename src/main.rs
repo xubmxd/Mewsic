@@ -14,7 +14,7 @@ use ratatui::{
     widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph},
     Terminal,
 };
-use ratatui_image::{picker::Picker, protocol::StatefulProtocol, StatefulImage};
+use ratatui_image::{picker::Picker, protocol::StatefulProtocol, Resize, StatefulImage};
 use rs_ytmusic_api::MusicClient;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -467,12 +467,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         state.cached_list_strings = state.search_results.iter()
                             .map(|res| format!(" {} // {}", res.title, res.artist))
                             .collect();
+                        
+                        // Select the first item so we don't lose keyboard context
                         state.list_state.select(Some(0));
-                        state.last_nav_time = Some(Instant::now());
+                        
+                        // Explicitly clear nav time so the 300ms preview timer does not start!
+                        state.last_nav_time = None; 
+                        state.preview_target_id = None;
                         
                         if let Some(task) = state.preview_task.take() { task.abort(); }
                         state.preview_art = None;
-                        state.preview_target_id = Some(state.search_results[0].id.clone());
                         
                         state.status_msg = String::from("SYS_STATUS: RECOMMENDATIONS LOADED.");
                     }
@@ -798,12 +802,12 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
     let right_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(8),
-            Constraint::Length(1),
-            Constraint::Length(6),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(0),
+            Constraint::Min(0),      // Flex space at the top to push everything down
+            Constraint::Length(8),   // Album art height
+            Constraint::Length(1),   // Spacer
+            Constraint::Length(6),   // Info text
+            Constraint::Length(1),   // Spacer
+            Constraint::Length(1),   // Gauge
         ])
         .split(right_inner_area);
 
@@ -814,12 +818,12 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
             Constraint::Length(16),
             Constraint::Min(0),
         ])
-        .split(right_layout[0]);
+        .split(right_layout[1]);
 
     let image_box_area = image_h_layout[1];
 
     if let Some(protocol) = display_art {
-        let image_widget = StatefulImage::new(None);
+        let image_widget = StatefulImage::new(None).resize(Resize::Fit(None));
         f.render_stateful_widget(image_widget, image_box_area, protocol);
     }
 
@@ -861,7 +865,7 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
     };
 
     let info_widget = Paragraph::new(track_info).alignment(Alignment::Center);
-    f.render_widget(info_widget, right_layout[2]);
+    f.render_widget(info_widget, right_layout[3]);
 
     let pos = if is_preview { 0.0 } else { state.playback_position };
     let dur = if is_preview { 0.0 } else { state.playback_duration };
@@ -881,7 +885,7 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         .ratio(ratio)
         .label(label);
     
-    f.render_widget(gauge, right_layout[4]);
+    f.render_widget(gauge, right_layout[5]);
 
     let status_bar = Paragraph::new(state.status_msg.as_str())
         .style(Style::default().fg(Color::Yellow))
