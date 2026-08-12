@@ -234,7 +234,7 @@ fn save_state(state: &SavedState) {
     }
 }
 
-fn process_artwork(mut img: DynamicImage) -> DynamicImage {
+fn process_artwork(img: DynamicImage) -> DynamicImage {
     let w = img.width();
     let h = img.height();
     if w == h {
@@ -814,7 +814,7 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         ])
         .split(main_layout[1]);
 
-    let header = Paragraph::new(" Mewsic")
+    let header = Paragraph::new("  Mewsic")
         .alignment(Alignment::Center)
         .style(Style::default().fg(state.theme.accent).add_modifier(Modifier::BOLD))
         .block(Block::default()
