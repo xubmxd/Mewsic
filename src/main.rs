@@ -277,11 +277,15 @@ fn execute_play(
         let client_clone = state.client.clone();
         let history_clone = state.play_history.clone();
         let tx_rec = tx.clone();
+        let limit = state.config.search_limit;
         
         state.rec_task = Some(tokio::spawn(async move {
             if let Ok(queue) = client_clone.fetch_watch_queue(&track_id).await {
                 let mut recs = Vec::new();
                 for item in queue {
+                    if recs.len() >= limit {
+                        break;
+                    }
                     let vid = item.video_id; 
                     if !history_clone.contains(&vid) {
                         let artwork_url = item.thumbnails.into_iter().max_by_key(|t| t.width).map(|t| {
