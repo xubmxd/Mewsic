@@ -60,8 +60,9 @@ struct AppConfig {
     pub skip_track_bind: char,
     pub set_next_bind: char,
     pub play_previous_bind: char,
-    pub loop_bind: char,
-    pub like_bind: char,
+    pub repeat_bind: char,
+    pub like_list_bind: char,
+    pub like_current_bind: char,
 }
 
 impl Default for AppConfig {
@@ -77,8 +78,9 @@ impl Default for AppConfig {
             skip_track_bind: 's',
             set_next_bind: 'n',
             play_previous_bind: 'p',
-            loop_bind: 'l',
-            like_bind: 'L',
+            repeat_bind: 'r',
+            like_list_bind: 'L',
+            like_current_bind: 'l',
         }
     }
 }
@@ -180,7 +182,7 @@ struct AppState {
     playback_position: f64,
     playback_duration: f64,
     is_buffering: bool,
-    looping: bool,
+    repeating: bool,
     upcoming_track: Option<SongResult>,
     play_history: HashSet<String>,
     play_history_queue: VecDeque<String>,
@@ -473,7 +475,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         playback_position: 0.0,
         playback_duration: 0.0,
         is_buffering: false,
-        looping: false,
+        repeating: false,
         upcoming_track: None,
         play_history: HashSet::new(),
         play_history_queue: VecDeque::new(),
@@ -510,7 +512,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         if is_idle && !state.is_buffering && state.current_track_id.is_some() {
             state.current_track_id = None;
             
-            if state.looping {
+            if state.repeating {
                 if let Some(curr) = state.saved_state.last_track.clone() {
                     execute_play(&mut state, curr, tx.clone(), true, false);
                 }
@@ -642,6 +644,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 let command = state.input_text.trim().to_lowercase();
                                 let tx_clone = tx.clone();
                                 let liked_copy = state.liked_songs.clone();
+                                let client_clone = state.client.clone();
+                                let current_track_id = state.current_track_id.clone();
+                                let rec_limit = state.config.recommendation_limit;
 
                                 state.status_msg = format!("SYS_STATUS: EXECUTING '{}'...", command);
 
@@ -651,6 +656,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                             let docs = vec![
                                                 SongResult { title: ":help".into(), artist: "Displays available commands".into(), id: "".into(), artwork_url: None },
                                                 SongResult { title: ":like | :l | :liked music".into(), artist: "Displays your locally liked songs".into(), id: "".into(), artwork_url: None },
+                                                SongResult { title: ":rec | :recommendation".into(), artist: "Displays raw recommendations for the current track".into(), id: "".into(), artwork_url: None },
                                             ];
                                             let _ = tx_clone.send(AppEvent::CommandCompleted("HELP MENU LOADED".into(), docs)).await;
                                         }
@@ -659,6 +665,40 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                                 let _ = tx_clone.send(AppEvent::CommandError("LIKED SONGS LIBRARY IS EMPTY".into())).await;
                                             } else {
                                                 let _ = tx_clone.send(AppEvent::CommandCompleted("LOCAL LIKED SONGS SYNCED".into(), liked_copy)).await;
+                                            }
+                                        }
+                                        ":rec" | ":recommendation" => {
+                                            if let Some(track_id) = current_track_id {
+                                                if let Ok(queue) = client_clone.fetch_watch_queue(&track_id).await {
+                                                    let mut recs = Vec::new();
+                                                    for item in queue {
+                                                        if recs.len() >= rec_limit {
+                                                            break;
+                                                        }
+                                                        let vid = item.video_id;
+                                                        let artwork_url = item.thumbnails.into_iter().max_by_key(|t| t.width).map(|t| {
+                                                            let mut url = t.url;
+                                                            if url.contains("ggpht.com") || url.contains("googleusercontent.com") {
+                                                                if let Some(idx) = url.find('=') {
+                                                                    url.truncate(idx);
+                                                                }
+                                                                url.push_str("=w800-h800-l90-rj");
+                                                            }
+                                                            url
+                                                        });
+                                                        recs.push(SongResult {
+                                                            title: item.title,
+                                                            artist: item.artists.name,
+                                                            id: vid,
+                                                            artwork_url,
+                                                        });
+                                                    }
+                                                    let _ = tx_clone.send(AppEvent::CommandCompleted("RAW RECOMMENDATIONS LOADED".into(), recs)).await;
+                                                } else {
+                                                    let _ = tx_clone.send(AppEvent::CommandError("FAILED TO FETCH RECOMMENDATIONS".into())).await;
+                                                }
+                                            } else {
+                                                let _ = tx_clone.send(AppEvent::CommandError("NO TRACK CURRENTLY PLAYING".into())).await;
                                             }
                                         }
                                         _ => {
@@ -783,24 +823,38 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 }
                             }
                         }
-                        KeyCode::Char(c) if c == state.config.like_bind => {
-                            let target_track = if let Some(i) = state.list_state.selected() {
-                                state.search_results.get(i).cloned()
+                        KeyCode::Char(c) if c == state.config.like_list_bind => {
+                            if let Some(i) = state.list_state.selected() {
+                                if let Some(track) = state.search_results.get(i).cloned() {
+                                    if !track.id.is_empty() {
+                                        if let Some(idx) = state.liked_songs.iter().position(|s| s.id == track.id) {
+                                            state.liked_songs.remove(idx);
+                                            state.status_msg = format!("SYS_STATUS: UNLIKED '{}'", track.title);
+                                        } else {
+                                            state.liked_songs.push(track.clone());
+                                            state.status_msg = format!("SYS_STATUS: LIKED '{}'", track.title);
+                                        }
+                                        save_liked_songs(&state.liked_songs);
+                                    }
+                                }
                             } else {
-                                state.saved_state.last_track.clone()
-                            };
-
-                            if let Some(track) = target_track {
+                                state.status_msg = String::from("SYS_ERR: NO TRACK HIGHLIGHTED IN LIST");
+                            }
+                        }
+                        KeyCode::Char(c) if c == state.config.like_current_bind => {
+                            if let Some(track) = state.saved_state.last_track.clone() {
                                 if !track.id.is_empty() {
                                     if let Some(idx) = state.liked_songs.iter().position(|s| s.id == track.id) {
                                         state.liked_songs.remove(idx);
-                                        state.status_msg = format!("SYS_STATUS: UNLIKED '{}'", track.title);
+                                        state.status_msg = format!("SYS_STATUS: UNLIKED CURRENT PLAYING '{}'", track.title);
                                     } else {
                                         state.liked_songs.push(track.clone());
-                                        state.status_msg = format!("SYS_STATUS: LIKED '{}'", track.title);
+                                        state.status_msg = format!("SYS_STATUS: LIKED CURRENT PLAYING '{}'", track.title);
                                     }
                                     save_liked_songs(&state.liked_songs);
                                 }
+                            } else {
+                                state.status_msg = String::from("SYS_ERR: NO TRACK CURRENTLY PLAYING");
                             }
                         }
                         KeyCode::Char(c) if c == state.config.skip_track_bind => {
@@ -825,9 +879,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 state.status_msg = String::from("SYS_STATUS: NO PREVIOUS TRACK AVAILABLE");
                             }
                         }
-                        KeyCode::Char(c) if c == state.config.loop_bind => {
-                            state.looping = !state.looping;
-                            state.status_msg = format!("SYS_STATUS: TRACK LOOP {}", if state.looping { "ENABLED" } else { "DISABLED" });
+                        KeyCode::Char(c) if c == state.config.repeat_bind => {
+                            state.repeating = !state.repeating;
+                            state.status_msg = format!("SYS_STATUS: TRACK REPEAT {}", if state.repeating { "ENABLED" } else { "DISABLED" });
                         }
                         KeyCode::Char(c) if c == state.config.volume_up_bind => {
                             if let Ok(vol) = state.mpv.get_property::<f64>("volume") {
@@ -983,7 +1037,7 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         let mut text_content = s.clone();
         if let Some(track) = state.search_results.get(i) {
             if state.liked_songs.iter().any(|liked| liked.id == track.id && !track.id.is_empty()) {
-                text_content = format!("♥ {}", s);
+                text_content = format!(" {}", s.trim_start());
             }
         }
 
@@ -1129,9 +1183,8 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         Some(track) => {
             let mut label = if is_preview { "PREVIEW" } else { "NOW PLAYING" };
             
-            // Show a heart if the currently displayed track is liked
             if state.liked_songs.iter().any(|liked| liked.id == track.id && !track.id.is_empty()) {
-                label = if is_preview { "♥ PREVIEW" } else { "♥ NOW PLAYING" };
+                label = if is_preview { " PREVIEW" } else { " NOW PLAYING" };
             }
             
             let mut lines = vec![
@@ -1143,8 +1196,8 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
             
             if !is_preview {
                 lines.push(Line::from(""));
-                if state.looping {
-                    lines.push(Line::from(Span::styled("[ LOOPING CURRENT TRACK ]", Style::default().fg(state.theme.primary))));
+                if state.repeating {
+                    lines.push(Line::from(Span::styled("[ REPEATING CURRENT TRACK ]", Style::default().fg(state.theme.primary))));
                 } else if let Some(up) = &state.upcoming_track {
                     lines.push(Line::from(Span::styled("[ UP NEXT ]", Style::default().fg(state.theme.primary))));
                     lines.extend(wrap_title("", &up.title, Style::default(), Style::default().fg(state.theme.primary)));
