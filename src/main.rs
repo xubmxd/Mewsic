@@ -18,7 +18,7 @@ use ratatui_image::{picker::Picker, protocol::StatefulProtocol, Resize, Stateful
 use rs_ytmusic_api::MusicClient;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashSet, VecDeque, HashMap},
+    collections::{HashSet, VecDeque},
     error::Error,
     fs, io,
     path::PathBuf,
@@ -46,8 +46,8 @@ enum ActiveList {
 enum AppEvent {
     SearchCompleted(Vec<SongResult>),
     SearchError(String),
-    PlayingArtLoaded(String, Arc<DynamicImage>),
-    PreviewArtLoaded(String, Arc<DynamicImage>),
+    PlayingArtLoaded(String, DynamicImage),
+    PreviewArtLoaded(String, DynamicImage),
     RecommendationsLoaded(String, Vec<SongResult>),
     CommandCompleted(String, Vec<SongResult>),
     ShowLikedSongs,
@@ -135,47 +135,6 @@ impl Default for AppTheme {
     }
 }
 
-struct ArtCache {
-    capacity: usize,
-    order: VecDeque<String>,
-    cache: HashMap<String, Arc<DynamicImage>>,
-}
-
-impl ArtCache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            order: VecDeque::with_capacity(capacity),
-            cache: HashMap::with_capacity(capacity),
-        }
-    }
-
-    fn get(&mut self, k: &str) -> Option<Arc<DynamicImage>> {
-        if self.cache.contains_key(k) {
-            self.order.retain(|x| x != k);
-            self.order.push_back(k.to_string());
-            self.cache.get(k).cloned() 
-        } else {
-            None
-        }
-    }
-
-    fn put(&mut self, k: String, v: Arc<DynamicImage>) {
-        if !self.cache.contains_key(&k) {
-            if self.cache.len() >= self.capacity {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.cache.remove(&oldest);
-                }
-            }
-            self.order.push_back(k.clone());
-        } else {
-            self.order.retain(|x| x != &k);
-            self.order.push_back(k.clone());
-        }
-        self.cache.insert(k, v);
-    }
-}
-
 fn hex_to_rgb(hex: &str) -> Option<Color> {
     if hex.len() == 7 && hex.starts_with('#') {
         let r = u8::from_str_radix(&hex[1..3], 16).ok()?;
@@ -220,13 +179,20 @@ struct AppState {
     input_text: String,
     search_results: Vec<SongResult>,
     active_list: ActiveList,
-    cached_list_strings: Vec<String>,
+    
+    needs_list_rebuild: bool,
+    cached_list_width: usize,
+    cached_list_text: Vec<String>,
+    
     status_msg: String,
     config: AppConfig,
     list_state: ListState,
     mpv: Mpv,
     saved_state: SavedState,
     liked_songs: Vec<SongResult>,
+    liked_loaded: bool,
+    liked_last_used: Instant,
+    liked_ids: HashSet<String>, 
     picker: Picker,
     client: Arc<MusicClient>,
     current_track_id: Option<String>,
@@ -237,6 +203,7 @@ struct AppState {
     search_task: Option<JoinHandle<()>>,
     last_nav_time: Option<Instant>,
     preview_target_id: Option<String>,
+    preview_requested: bool,
     playback_position: f64,
     playback_duration: f64,
     playback_state: PlaybackState,
@@ -249,7 +216,6 @@ struct AppState {
     theme: AppTheme,
     wal_mtime: Option<SystemTime>,
     last_theme_check: Instant,
-    art_cache: ArtCache,
     preview_gen: Arc<AtomicU64>,
     playing_gen: Arc<AtomicU64>,
 }
@@ -260,13 +226,6 @@ impl AppState {
             ActiveList::Search => &self.search_results,
             ActiveList::Liked => &self.liked_songs,
         }
-    }
-
-    fn rebuild_cached_strings(&mut self) {
-        self.cached_list_strings = self.active_results()
-            .iter()
-            .map(|res| format!(" {} // {}", res.title, res.artist))
-            .collect();
     }
 
     fn clamp_selection(&mut self) {
@@ -287,6 +246,7 @@ impl AppState {
         self.preview_art = None;
         self.last_nav_time = None;
         self.preview_target_id = None;
+        self.preview_requested = false;
         self.preview_gen.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -297,6 +257,7 @@ impl AppState {
 
         if self.preview_target_id != new_target_id {
             self.preview_target_id = new_target_id;
+            self.preview_requested = false;
             self.preview_gen.fetch_add(1, Ordering::Relaxed);
             if let Some(task) = self.preview_task.take() { task.abort(); }
             self.preview_art = None;
@@ -386,7 +347,7 @@ fn save_liked_songs(songs: &[SongResult]) {
     }
 }
 
-fn process_artwork(mut img: DynamicImage) -> Arc<DynamicImage> {
+fn process_artwork(mut img: DynamicImage) -> DynamicImage {
     let w = img.width();
     let h = img.height();
     
@@ -404,7 +365,7 @@ fn process_artwork(mut img: DynamicImage) -> Arc<DynamicImage> {
         img = img.crop_imm(x, y, art_dim, art_dim);
     }
     
-    Arc::new(img.resize_exact(256, 256, image::imageops::FilterType::Triangle))
+    img.resize_exact(256, 256, image::imageops::FilterType::Triangle)
 }
 
 fn fetch_playing_art(
@@ -482,6 +443,13 @@ fn execute_play(
     is_back: bool,
     start_paused: bool,
 ) {
+    let mut reused_art = None;
+    if let Some(target_id) = &state.preview_target_id {
+        if target_id == &track.id {
+            reused_art = state.preview_art.take();
+        }
+    }
+    
     state.clear_preview();
 
     if !is_back {
@@ -527,50 +495,50 @@ fn execute_play(
         state.playing_gen.fetch_add(1, Ordering::Relaxed);
         let my_gen = state.playing_gen.load(Ordering::Relaxed);
         
-        if let Some(art_url) = &track.artwork_url {
-            if let Some(cached_img) = state.art_cache.get(&track.id) {
-                state.playing_art = Some(state.picker.new_resize_protocol((*cached_img).clone()));
-            } else {
-                state.playing_task = Some(fetch_playing_art(track.id.clone(), art_url.clone(), tx.clone(), state.playing_gen.clone(), my_gen));
-            }
+        if let Some(protocol) = reused_art {
+            state.playing_art = Some(protocol);
+        } else if let Some(art_url) = &track.artwork_url {
+            state.playing_task = Some(fetch_playing_art(track.id.clone(), art_url.clone(), tx.clone(), state.playing_gen.clone(), my_gen));
         }
         
-        let client_clone = state.client.clone();
-        let history_clone = state.play_history.clone();
-        let tx_rec = tx.clone();
         let limit = state.config.recommendation_limit;
-        let source_track_id = track.id.clone();
-        
-        state.rec_task = Some(tokio::spawn(async move {
-            if let Ok(queue) = client_clone.fetch_watch_queue(&source_track_id).await {
-                let mut recs = Vec::new();
-                for item in queue {
-                    if recs.len() >= limit {
-                        break;
-                    }
-                    let vid = item.video_id; 
-                    if !history_clone.contains(&vid) {
-                        let artwork_url = item.thumbnails.into_iter().max_by_key(|t| t.width).map(|t| {
-                            let mut url = t.url;
-                            if url.contains("ggpht.com") || url.contains("googleusercontent.com") {
-                                if let Some(idx) = url.find('=') {
-                                    url.truncate(idx);
+        if limit > 0 {
+            let client_clone = state.client.clone();
+            let history_clone = state.play_history.clone();
+            let tx_rec = tx.clone();
+            let source_track_id = track.id.clone();
+            
+            state.rec_task = Some(tokio::spawn(async move {
+                if let Ok(queue) = client_clone.fetch_watch_queue(&source_track_id).await {
+                    let mut recs = Vec::new();
+                    for item in queue {
+                        if recs.len() >= limit {
+                            break;
+                        }
+                        let vid = item.video_id; 
+                        if !history_clone.contains(&vid) {
+                            let artwork_url = item.thumbnails.into_iter().max_by_key(|t| t.width).map(|t| {
+                                let mut url = t.url;
+                                if url.contains("ggpht.com") || url.contains("googleusercontent.com") {
+                                    if let Some(idx) = url.find('=') {
+                                        url.truncate(idx);
+                                    }
+                                    url.push_str("=w400-h400-l90-rj");
                                 }
-                                url.push_str("=w400-h400-l90-rj");
-                            }
-                            url
-                        });
-                        recs.push(SongResult {
-                            title: item.title,
-                            artist: item.artists.name,
-                            id: vid,
-                            artwork_url,
-                        });
+                                url
+                            });
+                            recs.push(SongResult {
+                                title: item.title,
+                                artist: item.artists.name,
+                                id: vid,
+                                artwork_url,
+                            });
+                        }
                     }
+                    let _ = tx_rec.send(AppEvent::RecommendationsLoaded(source_track_id, recs)).await;
                 }
-                let _ = tx_rec.send(AppEvent::RecommendationsLoaded(source_track_id, recs)).await;
-            }
-        }));
+            }));
+        }
     }
 }
 
@@ -584,7 +552,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let config = load_config();
     let saved_state = load_saved_state();
-    let liked_songs = load_liked_songs();
+    
+    let temp_liked = load_liked_songs();
+    let liked_ids: HashSet<String> = temp_liked.into_iter().map(|s| s.id).collect();
     
     let music_client = Arc::new(MusicClient::new().init().await.map_err(|e| e.to_string())?);
 
@@ -618,13 +588,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
         input_text: String::new(),
         search_results: Vec::new(),
         active_list: ActiveList::Search,
-        cached_list_strings: Vec::new(),
+        
+        needs_list_rebuild: true,
+        cached_list_width: 0,
+        cached_list_text: Vec::new(),
+        
         status_msg: format!("SYS_STATUS: READY. [LIMIT: {}] Press 'i' to search, ':' for commands.", config.search_limit),
         config,
         list_state: ListState::default(),
         mpv,
         saved_state,
-        liked_songs,
+        
+        liked_songs: Vec::new(),
+        liked_loaded: false,
+        liked_last_used: Instant::now(),
+        liked_ids,
+        
         picker,
         client: music_client,
         current_track_id: None,
@@ -635,6 +614,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         search_task: None,
         last_nav_time: None,
         preview_target_id: None,
+        preview_requested: false,
         playback_position: 0.0,
         playback_duration: 0.0,
         playback_state: PlaybackState::Idle,
@@ -647,7 +627,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         theme: initial_theme,
         wal_mtime: initial_mtime,
         last_theme_check: Instant::now(),
-        art_cache: ArtCache::new(40),
         preview_gen: Arc::new(AtomicU64::new(0)),
         playing_gen: Arc::new(AtomicU64::new(0)),
     };
@@ -671,6 +650,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     state.wal_mtime = Some(new_mtime);
                     state.status_msg = String::from("SYS_STATUS: PYWAL THEME SYNCED");
                 }
+            }
+            
+            if state.liked_loaded 
+                && state.active_list != ActiveList::Liked 
+                && state.liked_last_used.elapsed() >= Duration::from_secs(300) 
+            {
+                state.liked_songs = Vec::new();
+                state.liked_loaded = false;
             }
         }
 
@@ -736,21 +723,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
             if elapsed >= Duration::from_secs(5) {
                 state.clear_preview();
             } else if elapsed >= Duration::from_millis(300) {
-                if let Some(id) = &state.preview_target_id {
-                    if state.preview_task.is_none() && state.preview_art.is_none() {
-                        
+                if !state.preview_requested {
+                    if let Some(id) = &state.preview_target_id {
+                        state.preview_requested = true;
                         let track_match = state.active_results()
                             .iter()
                             .find(|t| &t.id == id && !id.is_empty())
-                            .map(|track| track.artwork_url.clone());
+                            .and_then(|track| track.artwork_url.clone());
                             
-                        if let Some(artwork_url_opt) = track_match {
-                            if let Some(cached_art) = state.art_cache.get(id) {
-                                state.preview_art = Some(state.picker.new_resize_protocol((*cached_art).clone()));
-                            } else if let Some(url) = artwork_url_opt {
-                                let my_gen = state.preview_gen.load(Ordering::Relaxed);
-                                state.preview_task = Some(fetch_preview_art(id.clone(), url, tx.clone(), state.preview_gen.clone(), my_gen));
-                            }
+                        if let Some(url) = track_match {
+                            let my_gen = state.preview_gen.load(Ordering::Relaxed);
+                            state.preview_task = Some(fetch_preview_art(id.clone(), url, tx.clone(), state.preview_gen.clone(), my_gen));
                         }
                     }
                 }
@@ -760,9 +743,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         while let Ok(event) = rx.try_recv() {
             match event {
                 AppEvent::ShowLikedSongs => {
+                    if !state.liked_loaded {
+                        state.liked_songs = load_liked_songs();
+                        state.liked_loaded = true;
+                    }
                     state.active_list = ActiveList::Liked;
+                    state.liked_last_used = Instant::now();
+                    
                     state.clamp_selection();
-                    state.rebuild_cached_strings();
+                    state.needs_list_rebuild = true;
                     state.update_selection_and_preview();
                     state.status_msg = String::from("SYS_STATUS: LOCAL LIKED SONGS LOADED.");
                 }
@@ -770,7 +759,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     state.search_results = results;
                     state.active_list = ActiveList::Search;
                     state.clamp_selection();
-                    state.rebuild_cached_strings();
+                    state.needs_list_rebuild = true;
                     state.update_selection_and_preview();
                     state.status_msg = String::from("SYS_STATUS: SEARCH COMPLETE. DATA RECEIVED.");
                 }
@@ -781,7 +770,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     state.search_results = results;
                     state.active_list = ActiveList::Search;
                     state.clamp_selection();
-                    state.rebuild_cached_strings();
+                    state.needs_list_rebuild = true;
                     state.update_selection_and_preview();
                     state.status_msg = format!("SYS_CMD: {}", msg);
                 }
@@ -789,15 +778,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     state.status_msg = format!("SYS_CMD_ERR: {}", err);
                 }
                 AppEvent::PlayingArtLoaded(id, img) => {
-                    state.art_cache.put(id.clone(), Arc::clone(&img));
                     if Some(&id) == state.current_track_id.as_ref() {
-                        state.playing_art = Some(state.picker.new_resize_protocol((*img).clone()));
+                        state.playing_art = Some(state.picker.new_resize_protocol(img));
                     }
                 }
                 AppEvent::PreviewArtLoaded(id, img) => {
-                    state.art_cache.put(id.clone(), Arc::clone(&img));
                     if Some(&id) == state.preview_target_id.as_ref() {
-                        state.preview_art = Some(state.picker.new_resize_protocol((*img).clone()));
+                        state.preview_art = Some(state.picker.new_resize_protocol(img));
                     }
                 }
                 AppEvent::RecommendationsLoaded(source_id, recs) => {
@@ -807,7 +794,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             
                             state.search_results = recs;
                             if state.active_list == ActiveList::Search {
-                                state.rebuild_cached_strings();
+                                state.needs_list_rebuild = true;
                                 state.clamp_selection();
                                 state.update_selection_and_preview();
                             }
@@ -835,7 +822,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             if state.input_text.starts_with(':') {
                                 let command = state.input_text.trim().to_lowercase();
                                 let tx_clone = tx.clone();
-                                let liked_is_empty = state.liked_songs.is_empty();
                                 let client_clone = state.client.clone();
                                 let current_track_id = state.current_track_id.clone();
                                 let rec_limit = state.config.recommendation_limit;
@@ -853,14 +839,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                             let _ = tx_clone.send(AppEvent::CommandCompleted("HELP MENU LOADED".into(), docs)).await;
                                         }
                                         ":l" | ":like" | ":liked" | ":liked music" => {
-                                            if liked_is_empty {
-                                                let _ = tx_clone.send(AppEvent::CommandError("LIKED SONGS LIBRARY IS EMPTY".into())).await;
-                                            } else {
-                                                let _ = tx_clone.send(AppEvent::ShowLikedSongs).await;
-                                            }
+                                            let _ = tx_clone.send(AppEvent::ShowLikedSongs).await;
                                         }
                                         ":rec" | ":recommendation" => {
-                                            if let Some(track_id) = current_track_id {
+                                            if rec_limit == 0 {
+                                                let _ = tx_clone.send(AppEvent::CommandError("RECOMMENDATIONS DISABLED (limit = 0)".into())).await;
+                                            } else if let Some(track_id) = current_track_id {
                                                 if let Ok(queue) = client_clone.fetch_watch_queue(&track_id).await {
                                                     let mut recs = Vec::new();
                                                     for item in queue {
@@ -962,6 +946,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             state.status_msg = String::from("SYS_STATUS: INPUT MODE ACTIVE.");
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
+                            if state.active_list == ActiveList::Liked { state.liked_last_used = Instant::now(); }
                             if !state.active_results().is_empty() {
                                 let i = match state.list_state.selected() {
                                     Some(i) => {
@@ -974,6 +959,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             }
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
+                            if state.active_list == ActiveList::Liked { state.liked_last_used = Instant::now(); }
                             if !state.active_results().is_empty() {
                                 let i = match state.list_state.selected() {
                                     Some(i) => {
@@ -986,6 +972,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             }
                         }
                         KeyCode::Enter => {
+                            if state.active_list == ActiveList::Liked { state.liked_last_used = Instant::now(); }
                             if let Some(i) = state.list_state.selected() {
                                 if let Some(track) = state.active_results().get(i).cloned() {
                                     if !track.id.is_empty() {
@@ -996,19 +983,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         }
                         KeyCode::Char(c) if c == state.config.like_list_bind => {
                             if let Some(i) = state.list_state.selected() {
-                                if let Some(track) = state.active_results().get(i).cloned() {
+                                let track_opt = state.active_results().get(i).cloned();
+                                if let Some(track) = track_opt {
                                     if !track.id.is_empty() {
+                                        if !state.liked_loaded {
+                                            state.liked_songs = load_liked_songs();
+                                            state.liked_loaded = true;
+                                        }
+                                        state.liked_last_used = Instant::now();
+
                                         let mut removed_from_active = false;
                                         if let Some(idx) = state.liked_songs.iter().position(|s| s.id == track.id) {
                                             state.liked_songs.remove(idx);
+                                            state.liked_ids.remove(&track.id);
                                             state.status_msg = format!("SYS_STATUS: UNLIKED '{}'", track.title);
                                             removed_from_active = true;
                                         } else {
                                             state.liked_songs.push(track.clone());
+                                            state.liked_ids.insert(track.id.clone());
                                             state.status_msg = format!("SYS_STATUS: LIKED '{}'", track.title);
                                         }
                                         save_liked_songs(&state.liked_songs);
-                                        state.rebuild_cached_strings();
+                                        state.needs_list_rebuild = true;
                                         
                                         if state.active_list == ActiveList::Liked && removed_from_active {
                                             state.clamp_selection();
@@ -1023,17 +1019,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         KeyCode::Char(c) if c == state.config.like_current_bind => {
                             if let Some(track) = state.saved_state.last_track.clone() {
                                 if !track.id.is_empty() {
+                                    if !state.liked_loaded {
+                                        state.liked_songs = load_liked_songs();
+                                        state.liked_loaded = true;
+                                    }
+                                    state.liked_last_used = Instant::now();
+
                                     let mut removed_from_active = false;
                                     if let Some(idx) = state.liked_songs.iter().position(|s| s.id == track.id) {
                                         state.liked_songs.remove(idx);
+                                        state.liked_ids.remove(&track.id);
                                         state.status_msg = format!("SYS_STATUS: UNLIKED CURRENT PLAYING '{}'", track.title);
                                         removed_from_active = true;
                                     } else {
                                         state.liked_songs.push(track.clone());
+                                        state.liked_ids.insert(track.id.clone());
                                         state.status_msg = format!("SYS_STATUS: LIKED CURRENT PLAYING '{}'", track.title);
                                     }
                                     save_liked_songs(&state.liked_songs);
-                                    state.rebuild_cached_strings();
+                                    state.needs_list_rebuild = true;
                                     
                                     if state.active_list == ActiveList::Liked && removed_from_active {
                                         state.clamp_selection();
@@ -1219,36 +1223,46 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
 
     let left_pane_width = (size.width * 60 / 100).saturating_sub(6) as usize; 
 
-    let list_items: Vec<ListItem> = state.cached_list_strings.iter().enumerate().map(|(i, s)| {
-        let mut lines = Vec::new();
-        let mut current_line = String::new();
+    if state.needs_list_rebuild || state.cached_list_width != left_pane_width {
+        let mut items = Vec::with_capacity(state.active_results().len());
         
-        let mut text_content = s.clone();
-        if let Some(track) = state.active_results().get(i) {
-            if state.liked_songs.iter().any(|liked| liked.id == track.id && !track.id.is_empty()) {
-                text_content = format!("  {}", s.trim_start());
+        for track in state.active_results() {
+            let mut s = format!(" {} // {}", track.title, track.artist);
+            if !track.id.is_empty() && state.liked_ids.contains(&track.id) {
+                s = format!("  {}", s.trim_start());
             }
-        }
 
-        for word in text_content.split_whitespace() {
-            if current_line.len() + word.len() + 1 > left_pane_width {
-                if !current_line.is_empty() {
-                    lines.push(Line::from(current_line.clone()));
-                    current_line.clear();
-                    current_line.push_str("    "); 
+            let mut lines = Vec::new();
+            let mut current_line = String::new();
+
+            for word in s.split_whitespace() {
+                if current_line.chars().count() + word.chars().count() + 1 > left_pane_width {
+                    if !current_line.is_empty() {
+                        lines.push(current_line.clone());
+                        current_line.clear();
+                        current_line.push_str("    "); 
+                    }
                 }
+                if !current_line.is_empty() && current_line != "    " {
+                    current_line.push(' ');
+                }
+                current_line.push_str(word);
             }
-            if !current_line.is_empty() && current_line != "    " {
-                current_line.push(' ');
+            if !current_line.is_empty() {
+                lines.push(current_line);
             }
-            current_line.push_str(word);
-        }
-        if !current_line.is_empty() {
-            lines.push(Line::from(current_line));
+            items.push(lines.join("\n"));
         }
         
-        ListItem::new(lines)
-    }).collect();
+        state.cached_list_width = left_pane_width;
+        state.cached_list_text = items;
+        state.needs_list_rebuild = false;
+    }
+
+    let cached_items_ref = &state.cached_list_text;
+    let list_items = cached_items_ref.iter().map(|s| {
+        ListItem::new(s.as_str())
+    });
 
     let results_list = List::new(list_items)
         .block(Block::default()
@@ -1373,7 +1387,7 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         Some(ref track) => {
             let mut label = if is_preview { "PREVIEW" } else { "NOW PLAYING" };
             
-            if state.liked_songs.iter().any(|liked| liked.id == track.id && !track.id.is_empty()) {
+            if !track.id.is_empty() && state.liked_ids.contains(&track.id) {
                 label = if is_preview { "  PREVIEW" } else { "  NOW PLAYING" };
             }
             
