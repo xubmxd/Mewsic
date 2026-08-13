@@ -11,7 +11,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Gauge, List, ListItem, ListState, Paragraph},
     Terminal,
 };
 use ratatui_image::{picker::Picker, protocol::StatefulProtocol, Resize, StatefulImage};
@@ -29,12 +29,20 @@ use std::{
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum PlaybackState {
+    Idle,
+    Loading,
+    Playing,
+    Failed,
+}
+
 enum AppEvent {
     SearchCompleted(Vec<SongResult>),
     SearchError(String),
     PlayingArtLoaded(String, Arc<DynamicImage>),
     PreviewArtLoaded(String, Arc<DynamicImage>),
-    RecommendationsLoaded(Vec<SongResult>),
+    RecommendationsLoaded(String, Vec<SongResult>),
     CommandCompleted(String, Vec<SongResult>),
     CommandError(String),
 }
@@ -120,8 +128,6 @@ impl Default for AppTheme {
     }
 }
 
-// Bounded LRU Cache sharing ownership of processed images via Arc.
-// Limits cache to fully processed 256x256 elements, preventing pixel buffer duplication.
 struct ArtCache {
     capacity: usize,
     order: VecDeque<String>,
@@ -141,7 +147,7 @@ impl ArtCache {
         if self.cache.contains_key(k) {
             self.order.retain(|x| x != k);
             self.order.push_back(k.to_string());
-            self.cache.get(k).cloned() // Cheap pointer clone, no pixel data copied
+            self.cache.get(k).cloned() 
         } else {
             None
         }
@@ -225,7 +231,7 @@ struct AppState {
     preview_target_id: Option<String>,
     playback_position: f64,
     playback_duration: f64,
-    is_buffering: bool,
+    playback_state: PlaybackState,
     repeating: bool,
     upcoming_track: Option<SongResult>,
     play_history: HashSet<String>,
@@ -436,10 +442,14 @@ fn execute_play(
         state.play_history.insert(track_id.clone());
     }
 
-    state.status_msg = format!("SYS_STATUS: BUFFERING -> {} // {}", track.title, track.artist);
+    state.status_msg = format!("[PLAYBACK] Requested: {} | id={}", track.title, track.id);
     let url = format!("https://www.youtube.com/watch?v={}", track.id);
+    
+    state.playback_state = PlaybackState::Loading;
+    
     if let Err(e) = state.mpv.command("loadfile", &[&url, "replace"]) {
-        state.status_msg = format!("SYS_ERR: PLAYBACK FAILED - {}", e);
+        state.status_msg = format!("[PLAYBACK] Playback failed: {}", e);
+        state.playback_state = PlaybackState::Failed;
     } else {
         let _ = state.mpv.set_property("pause", start_paused);
         state.saved_state.last_track = Some(track.clone());
@@ -456,14 +466,12 @@ fn execute_play(
         state.last_nav_time = None;
         state.preview_target_id = None;
         state.current_track_id = Some(track.id.clone());
-        state.is_buffering = true;
         
         state.playing_gen.fetch_add(1, Ordering::Relaxed);
         let my_gen = state.playing_gen.load(Ordering::Relaxed);
         
         if let Some(art_url) = &track.artwork_url {
             if let Some(cached_img) = state.art_cache.get(&track.id) {
-                // Apply instantly without routing through async channels
                 state.playing_art = Some(state.picker.new_resize_protocol((*cached_img).clone()));
             } else {
                 state.playing_task = Some(fetch_playing_art(track.id.clone(), art_url.clone(), tx.clone(), state.playing_gen.clone(), my_gen));
@@ -474,9 +482,10 @@ fn execute_play(
         let history_clone = state.play_history.clone();
         let tx_rec = tx.clone();
         let limit = state.config.recommendation_limit;
+        let source_track_id = track.id.clone();
         
         state.rec_task = Some(tokio::spawn(async move {
-            if let Ok(queue) = client_clone.fetch_watch_queue(&track_id).await {
+            if let Ok(queue) = client_clone.fetch_watch_queue(&source_track_id).await {
                 let mut recs = Vec::new();
                 for item in queue {
                     if recs.len() >= limit {
@@ -502,7 +511,7 @@ fn execute_play(
                         });
                     }
                 }
-                let _ = tx_rec.send(AppEvent::RecommendationsLoaded(recs)).await;
+                let _ = tx_rec.send(AppEvent::RecommendationsLoaded(source_track_id, recs)).await;
             }
         }));
     }
@@ -570,7 +579,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         preview_target_id: None,
         playback_position: 0.0,
         playback_duration: 0.0,
-        is_buffering: false,
+        playback_state: PlaybackState::Idle,
         repeating: false,
         upcoming_track: None,
         play_history: HashSet::new(),
@@ -591,7 +600,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     loop {
-        // Lifecycle Cleanup: Free handles of tasks that have naturally finished
         if let Some(task) = &state.preview_task { if task.is_finished() { state.preview_task = None; } }
         if let Some(task) = &state.playing_task { if task.is_finished() { state.playing_task = None; } }
         if let Some(task) = &state.search_task { if task.is_finished() { state.search_task = None; } }
@@ -608,23 +616,62 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
         }
 
-        let is_idle = state.mpv.get_property::<bool>("idle-active").unwrap_or(false);
+        let mut auto_advance = false;
+        let mut replay_current = false;
 
-        if state.is_buffering && !is_idle {
-            state.is_buffering = false;
+        while let Some(event_result) = state.mpv.wait_event(0.0) {
+            if let Ok(event) = event_result {
+                match event {
+                    libmpv2::events::Event::EndFile(reason) => {
+                        // Raw mpv_end_file_reason mappings:
+                        // 0 = MPV_END_FILE_REASON_EOF
+                        // 4 = MPV_END_FILE_REASON_ERROR
+                        match reason {
+                            0 => {
+                                if state.playback_state == PlaybackState::Playing {
+                                    state.status_msg = String::from("[PLAYBACK] Normal EOF → auto-advancing");
+                                    state.playback_state = PlaybackState::Idle;
+                                    if state.repeating {
+                                        replay_current = true;
+                                    } else {
+                                        auto_advance = true;
+                                    }
+                                } else {
+                                    state.status_msg = String::from("[PLAYBACK] Ignoring replacement EOF event");
+                                }
+                            }
+                            4 => {
+                                state.status_msg = String::from("[PLAYBACK] Playback failed: stream error");
+                                state.playback_state = PlaybackState::Failed;
+                            }
+                            _ => {
+                                if state.playback_state == PlaybackState::Playing {
+                                    state.status_msg = String::from("[PLAYBACK] Playback stopped manually");
+                                    state.playback_state = PlaybackState::Idle;
+                                }
+                            }
+                        }
+                    }
+                    libmpv2::events::Event::FileLoaded => {
+                        if state.playback_state == PlaybackState::Loading {
+                            state.playback_state = PlaybackState::Playing;
+                            if let Some(ref id) = state.current_track_id {
+                                state.status_msg = format!("[PLAYBACK] File loaded successfully: id={}", id);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
 
-        if is_idle && !state.is_buffering && state.current_track_id.is_some() {
-            state.current_track_id = None;
-            
-            if state.repeating {
-                if let Some(curr) = state.saved_state.last_track.clone() {
-                    execute_play(&mut state, curr, tx.clone(), true, false);
-                }
-            } else if let Some(next) = state.upcoming_track.clone() {
+        if replay_current {
+            if let Some(curr) = state.saved_state.last_track.clone() {
+                execute_play(&mut state, curr, tx.clone(), true, false);
+            }
+        } else if auto_advance {
+            if let Some(next) = state.upcoming_track.clone() {
                 execute_play(&mut state, next, tx.clone(), false, false);
-            } else {
-                state.status_msg = String::from("SYS_STATUS: PLAYBACK ENDED");
             }
         }
 
@@ -643,7 +690,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     if state.preview_task.is_none() && state.preview_art.is_none() {
                         if let Some(track) = state.search_results.iter().find(|t| &t.id == id && !id.is_empty()) {
                             if let Some(cached_art) = state.art_cache.get(id) {
-                                // Apply immediately in the UI loop, bypassing channels
                                 state.preview_art = Some(state.picker.new_resize_protocol((*cached_art).clone()));
                             } else if let Some(url) = &track.artwork_url {
                                 let my_gen = state.preview_gen.load(Ordering::Relaxed);
@@ -714,34 +760,36 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 AppEvent::PlayingArtLoaded(id, img) => {
                     state.art_cache.put(id.clone(), Arc::clone(&img));
                     if Some(&id) == state.current_track_id.as_ref() {
-                        // Create protocol and deep copy ONLY the final downsized 256x256 buffer
                         state.playing_art = Some(state.picker.new_resize_protocol((*img).clone()));
                     }
                 }
                 AppEvent::PreviewArtLoaded(id, img) => {
                     state.art_cache.put(id.clone(), Arc::clone(&img));
                     if Some(&id) == state.preview_target_id.as_ref() {
-                        // Create protocol and deep copy ONLY the final downsized 256x256 buffer
                         state.preview_art = Some(state.picker.new_resize_protocol((*img).clone()));
                     }
                 }
-                AppEvent::RecommendationsLoaded(recs) => {
-                    if !recs.is_empty() {
-                        state.upcoming_track = Some(recs[0].clone());
-                        state.search_results = recs;
-                        state.cached_list_strings = state.search_results.iter()
-                            .map(|res| format!(" {} // {}", res.title, res.artist))
-                            .collect();
-                        
-                        state.list_state.select(Some(0));
-                        state.last_nav_time = None; 
-                        state.preview_target_id = None;
-                        state.preview_gen.fetch_add(1, Ordering::Relaxed);
-                        
-                        if let Some(task) = state.preview_task.take() { task.abort(); }
-                        state.preview_art = None;
-                        
-                        state.status_msg = String::from("SYS_STATUS: RECOMMENDATIONS LOADED.");
+                AppEvent::RecommendationsLoaded(source_id, recs) => {
+                    if state.current_track_id.as_deref() == Some(source_id.as_str()) {
+                        if !recs.is_empty() {
+                            state.upcoming_track = Some(recs[0].clone());
+                            state.search_results = recs;
+                            state.cached_list_strings = state.search_results.iter()
+                                .map(|res| format!(" {} // {}", res.title, res.artist))
+                                .collect();
+                            
+                            state.list_state.select(Some(0));
+                            state.last_nav_time = None; 
+                            state.preview_target_id = None;
+                            state.preview_gen.fetch_add(1, Ordering::Relaxed);
+                            
+                            if let Some(task) = state.preview_task.take() { task.abort(); }
+                            state.preview_art = None;
+                            
+                            state.status_msg = String::from("SYS_STATUS: RECOMMENDATIONS LOADED.");
+                        }
+                    } else {
+                        state.status_msg = format!("[PLAYBACK] Ignored stale recommendations for id={}", source_id);
                     }
                 }
             }
