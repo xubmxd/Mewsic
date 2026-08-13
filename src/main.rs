@@ -18,11 +18,12 @@ use ratatui_image::{picker::Picker, protocol::StatefulProtocol, Resize, Stateful
 use rs_ytmusic_api::MusicClient;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashSet, VecDeque, HashMap},
     error::Error,
     fs, io,
     path::PathBuf,
     sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::mpsc;
@@ -31,8 +32,8 @@ use tokio::task::JoinHandle;
 enum AppEvent {
     SearchCompleted(Vec<SongResult>),
     SearchError(String),
-    PlayingArtLoaded(String, DynamicImage),
-    PreviewArtLoaded(String, DynamicImage),
+    PlayingArtLoaded(String, Arc<DynamicImage>),
+    PreviewArtLoaded(String, Arc<DynamicImage>),
     RecommendationsLoaded(Vec<SongResult>),
     CommandCompleted(String, Vec<SongResult>),
     CommandError(String),
@@ -119,6 +120,49 @@ impl Default for AppTheme {
     }
 }
 
+// Bounded LRU Cache sharing ownership of processed images via Arc.
+// Limits cache to fully processed 256x256 elements, preventing pixel buffer duplication.
+struct ArtCache {
+    capacity: usize,
+    order: VecDeque<String>,
+    cache: HashMap<String, Arc<DynamicImage>>,
+}
+
+impl ArtCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            order: VecDeque::with_capacity(capacity),
+            cache: HashMap::with_capacity(capacity),
+        }
+    }
+
+    fn get(&mut self, k: &str) -> Option<Arc<DynamicImage>> {
+        if self.cache.contains_key(k) {
+            self.order.retain(|x| x != k);
+            self.order.push_back(k.to_string());
+            self.cache.get(k).cloned() // Cheap pointer clone, no pixel data copied
+        } else {
+            None
+        }
+    }
+
+    fn put(&mut self, k: String, v: Arc<DynamicImage>) {
+        if !self.cache.contains_key(&k) {
+            if self.cache.len() >= self.capacity {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.cache.remove(&oldest);
+                }
+            }
+            self.order.push_back(k.clone());
+        } else {
+            self.order.retain(|x| x != &k);
+            self.order.push_back(k.clone());
+        }
+        self.cache.insert(k, v);
+    }
+}
+
 fn hex_to_rgb(hex: &str) -> Option<Color> {
     if hex.len() == 7 && hex.starts_with('#') {
         let r = u8::from_str_radix(&hex[1..3], 16).ok()?;
@@ -191,6 +235,9 @@ struct AppState {
     theme: AppTheme,
     wal_mtime: Option<SystemTime>,
     last_theme_check: Instant,
+    art_cache: ArtCache,
+    preview_gen: Arc<AtomicU64>,
+    playing_gen: Arc<AtomicU64>,
 }
 
 fn load_config() -> AppConfig {
@@ -273,48 +320,89 @@ fn save_liked_songs(songs: &[SongResult]) {
     }
 }
 
-fn process_artwork(img: DynamicImage) -> DynamicImage {
+fn process_artwork(mut img: DynamicImage) -> Arc<DynamicImage> {
     let w = img.width();
     let h = img.height();
-    if w == h {
-        return img;
+    
+    if w != h {
+        let art_dim = if (w * 3).abs_diff(h * 4) <= 10 {
+            w * 9 / 16
+        } else if (w * 9).abs_diff(h * 16) <= 10 {
+            h
+        } else {
+            w.min(h)
+        };
+        
+        let x = (w - art_dim) / 2;
+        let y = (h - art_dim) / 2;
+        img = img.crop_imm(x, y, art_dim, art_dim);
     }
     
-    let art_dim = if (w * 3).abs_diff(h * 4) <= 10 {
-        w * 9 / 16
-    } else if (w * 9).abs_diff(h * 16) <= 10 {
-        h
-    } else {
-        w.min(h)
-    };
-    
-    let x = (w - art_dim) / 2;
-    let y = (h - art_dim) / 2;
-    img.crop_imm(x, y, art_dim, art_dim)
+    Arc::new(img.resize_exact(256, 256, image::imageops::FilterType::Triangle))
 }
 
-fn fetch_playing_art(track_id: String, url: String, tx: mpsc::Sender<AppEvent>) -> JoinHandle<()> {
+fn fetch_playing_art(
+    track_id: String, 
+    url: String, 
+    tx: mpsc::Sender<AppEvent>,
+    gen_tracker: Arc<AtomicU64>,
+    my_gen: u64
+) -> JoinHandle<()> {
     tokio::spawn(async move {
+        if gen_tracker.load(Ordering::Relaxed) != my_gen { return; }
+        
         if let Ok(resp) = reqwest::get(&url).await {
+            if gen_tracker.load(Ordering::Relaxed) != my_gen { return; }
+            
             if let Ok(bytes) = resp.bytes().await {
-                if let Ok(img) = image::load_from_memory(&bytes) {
-                    drop(bytes);
-                    let processed = process_artwork(img);
-                    let _ = tx.send(AppEvent::PlayingArtLoaded(track_id, processed)).await;
+                if gen_tracker.load(Ordering::Relaxed) != my_gen { return; }
+                
+                let gen_clone = gen_tracker.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    if gen_clone.load(Ordering::Relaxed) != my_gen { return None; }
+                    let img = image::load_from_memory(&bytes).ok()?;
+                    if gen_clone.load(Ordering::Relaxed) != my_gen { return None; }
+                    Some(process_artwork(img))
+                }).await;
+
+                if let Ok(Some(processed)) = result {
+                    if gen_tracker.load(Ordering::Relaxed) == my_gen {
+                        let _ = tx.send(AppEvent::PlayingArtLoaded(track_id, processed)).await;
+                    }
                 }
             }
         }
     })
 }
 
-fn fetch_preview_art(track_id: String, url: String, tx: mpsc::Sender<AppEvent>) -> JoinHandle<()> {
+fn fetch_preview_art(
+    track_id: String, 
+    url: String, 
+    tx: mpsc::Sender<AppEvent>,
+    gen_tracker: Arc<AtomicU64>,
+    my_gen: u64
+) -> JoinHandle<()> {
     tokio::spawn(async move {
+        if gen_tracker.load(Ordering::Relaxed) != my_gen { return; }
+        
         if let Ok(resp) = reqwest::get(&url).await {
+            if gen_tracker.load(Ordering::Relaxed) != my_gen { return; }
+            
             if let Ok(bytes) = resp.bytes().await {
-                if let Ok(img) = image::load_from_memory(&bytes) {
-                    drop(bytes);
-                    let processed = process_artwork(img);
-                    let _ = tx.send(AppEvent::PreviewArtLoaded(track_id, processed)).await;
+                if gen_tracker.load(Ordering::Relaxed) != my_gen { return; }
+                
+                let gen_clone = gen_tracker.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    if gen_clone.load(Ordering::Relaxed) != my_gen { return None; }
+                    let img = image::load_from_memory(&bytes).ok()?;
+                    if gen_clone.load(Ordering::Relaxed) != my_gen { return None; }
+                    Some(process_artwork(img))
+                }).await;
+
+                if let Ok(Some(processed)) = result {
+                    if gen_tracker.load(Ordering::Relaxed) == my_gen {
+                        let _ = tx.send(AppEvent::PreviewArtLoaded(track_id, processed)).await;
+                    }
                 }
             }
         }
@@ -370,8 +458,16 @@ fn execute_play(
         state.current_track_id = Some(track.id.clone());
         state.is_buffering = true;
         
+        state.playing_gen.fetch_add(1, Ordering::Relaxed);
+        let my_gen = state.playing_gen.load(Ordering::Relaxed);
+        
         if let Some(art_url) = &track.artwork_url {
-            state.playing_task = Some(fetch_playing_art(track.id.clone(), art_url.clone(), tx.clone()));
+            if let Some(cached_img) = state.art_cache.get(&track.id) {
+                // Apply instantly without routing through async channels
+                state.playing_art = Some(state.picker.new_resize_protocol((*cached_img).clone()));
+            } else {
+                state.playing_task = Some(fetch_playing_art(track.id.clone(), art_url.clone(), tx.clone(), state.playing_gen.clone(), my_gen));
+            }
         }
         
         let client_clone = state.client.clone();
@@ -394,7 +490,7 @@ fn execute_play(
                                 if let Some(idx) = url.find('=') {
                                     url.truncate(idx);
                                 }
-                                url.push_str("=w800-h800-l90-rj");
+                                url.push_str("=w400-h400-l90-rj");
                             }
                             url
                         });
@@ -484,6 +580,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         theme: initial_theme,
         wal_mtime: initial_mtime,
         last_theme_check: Instant::now(),
+        art_cache: ArtCache::new(40),
+        preview_gen: Arc::new(AtomicU64::new(0)),
+        playing_gen: Arc::new(AtomicU64::new(0)),
     };
 
     if let Some(track) = state.saved_state.last_track.clone() {
@@ -492,6 +591,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     loop {
+        // Lifecycle Cleanup: Free handles of tasks that have naturally finished
+        if let Some(task) = &state.preview_task { if task.is_finished() { state.preview_task = None; } }
+        if let Some(task) = &state.playing_task { if task.is_finished() { state.playing_task = None; } }
+        if let Some(task) = &state.search_task { if task.is_finished() { state.search_task = None; } }
+        if let Some(task) = &state.rec_task { if task.is_finished() { state.rec_task = None; } }
+
         if state.last_theme_check.elapsed() >= Duration::from_secs(2) {
             state.last_theme_check = Instant::now();
             if let Some((new_theme, new_mtime)) = load_pywal_theme() {
@@ -532,12 +637,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 state.preview_art = None;
                 state.last_nav_time = None;
                 state.preview_target_id = None;
+                state.preview_gen.fetch_add(1, Ordering::Relaxed);
             } else if elapsed >= Duration::from_millis(300) {
                 if let Some(id) = &state.preview_target_id {
                     if state.preview_task.is_none() && state.preview_art.is_none() {
                         if let Some(track) = state.search_results.iter().find(|t| &t.id == id && !id.is_empty()) {
-                            if let Some(url) = &track.artwork_url {
-                                state.preview_task = Some(fetch_preview_art(id.clone(), url.clone(), tx.clone()));
+                            if let Some(cached_art) = state.art_cache.get(id) {
+                                // Apply immediately in the UI loop, bypassing channels
+                                state.preview_art = Some(state.picker.new_resize_protocol((*cached_art).clone()));
+                            } else if let Some(url) = &track.artwork_url {
+                                let my_gen = state.preview_gen.load(Ordering::Relaxed);
+                                state.preview_task = Some(fetch_preview_art(id.clone(), url.clone(), tx.clone(), state.preview_gen.clone(), my_gen));
                             }
                         }
                     }
@@ -561,12 +671,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         if let Some(task) = state.preview_task.take() { task.abort(); }
                         state.preview_art = None;
                         state.preview_target_id = Some(state.search_results[0].id.clone());
+                        state.preview_gen.fetch_add(1, Ordering::Relaxed);
                     } else {
                         state.list_state.select(None);
                         state.last_nav_time = None;
                         if let Some(task) = state.preview_task.take() { task.abort(); }
                         state.preview_art = None;
                         state.preview_target_id = None;
+                        state.preview_gen.fetch_add(1, Ordering::Relaxed);
                     }
                     state.status_msg = String::from("SYS_STATUS: SEARCH COMPLETE. DATA RECEIVED.");
                 }
@@ -585,12 +697,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         if let Some(task) = state.preview_task.take() { task.abort(); }
                         state.preview_art = None;
                         state.preview_target_id = Some(state.search_results[0].id.clone());
+                        state.preview_gen.fetch_add(1, Ordering::Relaxed);
                     } else {
                         state.list_state.select(None);
                         state.last_nav_time = None;
                         if let Some(task) = state.preview_task.take() { task.abort(); }
                         state.preview_art = None;
                         state.preview_target_id = None;
+                        state.preview_gen.fetch_add(1, Ordering::Relaxed);
                     }
                     state.status_msg = format!("SYS_CMD: {}", msg);
                 }
@@ -598,13 +712,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     state.status_msg = format!("SYS_CMD_ERR: {}", err);
                 }
                 AppEvent::PlayingArtLoaded(id, img) => {
+                    state.art_cache.put(id.clone(), Arc::clone(&img));
                     if Some(&id) == state.current_track_id.as_ref() {
-                        state.playing_art = Some(state.picker.new_resize_protocol(img));
+                        // Create protocol and deep copy ONLY the final downsized 256x256 buffer
+                        state.playing_art = Some(state.picker.new_resize_protocol((*img).clone()));
                     }
                 }
                 AppEvent::PreviewArtLoaded(id, img) => {
+                    state.art_cache.put(id.clone(), Arc::clone(&img));
                     if Some(&id) == state.preview_target_id.as_ref() {
-                        state.preview_art = Some(state.picker.new_resize_protocol(img));
+                        // Create protocol and deep copy ONLY the final downsized 256x256 buffer
+                        state.preview_art = Some(state.picker.new_resize_protocol((*img).clone()));
                     }
                 }
                 AppEvent::RecommendationsLoaded(recs) => {
@@ -618,6 +736,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         state.list_state.select(Some(0));
                         state.last_nav_time = None; 
                         state.preview_target_id = None;
+                        state.preview_gen.fetch_add(1, Ordering::Relaxed);
                         
                         if let Some(task) = state.preview_task.take() { task.abort(); }
                         state.preview_art = None;
@@ -682,7 +801,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                                                 if let Some(idx) = url.find('=') {
                                                                     url.truncate(idx);
                                                                 }
-                                                                url.push_str("=w800-h800-l90-rj");
+                                                                url.push_str("=w400-h400-l90-rj");
                                                             }
                                                             url
                                                         });
@@ -719,6 +838,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 state.preview_art = None;
                                 state.preview_target_id = None;
                                 state.last_nav_time = None;
+                                state.preview_gen.fetch_add(1, Ordering::Relaxed);
                                 
                                 state.search_task = Some(tokio::spawn(async move {
                                     match perform_search(client_clone, &query, limit).await {
@@ -790,6 +910,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 
                                 if let Some(track) = state.search_results.get(i) {
                                     state.preview_target_id = Some(track.id.clone());
+                                    state.preview_gen.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                         }
@@ -811,6 +932,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 
                                 if let Some(track) = state.search_results.get(i) {
                                     state.preview_target_id = Some(track.id.clone());
+                                    state.preview_gen.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                         }
@@ -945,7 +1067,7 @@ async fn perform_search(client: Arc<MusicClient>, query: &str, limit: usize) -> 
                 if let Some(idx) = url.find('=') {
                     url.truncate(idx);
                 }
-                url.push_str("=w800-h800-l90-rj");
+                url.push_str("=w400-h400-l90-rj");
             }
             url
         });
@@ -1037,7 +1159,7 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         let mut text_content = s.clone();
         if let Some(track) = state.search_results.get(i) {
             if state.liked_songs.iter().any(|liked| liked.id == track.id && !track.id.is_empty()) {
-                text_content = format!(" {}", s.trim_start());
+                text_content = format!("  {}", s.trim_start());
             }
         }
 
@@ -1184,7 +1306,7 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
             let mut label = if is_preview { "PREVIEW" } else { "NOW PLAYING" };
             
             if state.liked_songs.iter().any(|liked| liked.id == track.id && !track.id.is_empty()) {
-                label = if is_preview { " PREVIEW" } else { " NOW PLAYING" };
+                label = if is_preview { "  PREVIEW" } else { "  NOW PLAYING" };
             }
             
             let mut lines = vec![
