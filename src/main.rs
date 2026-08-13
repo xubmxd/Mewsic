@@ -34,9 +34,11 @@ enum AppEvent {
     PlayingArtLoaded(String, DynamicImage),
     PreviewArtLoaded(String, DynamicImage),
     RecommendationsLoaded(Vec<SongResult>),
+    CommandCompleted(String, Vec<SongResult>),
+    CommandError(String),
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 struct SongResult {
     title: String,
     artist: String,
@@ -46,8 +48,10 @@ struct SongResult {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(default)]
 struct AppConfig {
     pub search_limit: usize,
+    pub recommendation_limit: usize,
     pub volume_up_bind: char,
     pub volume_down_bind: char,
     pub play_pause_bind: char,
@@ -57,12 +61,14 @@ struct AppConfig {
     pub set_next_bind: char,
     pub play_previous_bind: char,
     pub loop_bind: char,
+    pub like_bind: char,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             search_limit: 12,
+            recommendation_limit: 12,
             volume_up_bind: '=',
             volume_down_bind: '-',
             play_pause_bind: ' ',
@@ -72,6 +78,7 @@ impl Default for AppConfig {
             set_next_bind: 'n',
             play_previous_bind: 'p',
             loop_bind: 'l',
+            like_bind: 'L',
         }
     }
 }
@@ -159,6 +166,7 @@ struct AppState {
     list_state: ListState,
     mpv: Mpv,
     saved_state: SavedState,
+    liked_songs: Vec<SongResult>,
     picker: Picker,
     client: Arc<MusicClient>,
     current_track_id: Option<String>,
@@ -210,6 +218,11 @@ fn state_file_path() -> Option<PathBuf> {
         .map(|proj_dirs| proj_dirs.data_local_dir().join("state.toml"))
 }
 
+fn liked_file_path() -> Option<PathBuf> {
+    ProjectDirs::from("com", "mewsic", "mewsic_rs")
+        .map(|proj_dirs| proj_dirs.data_local_dir().join("liked.json"))
+}
+
 fn load_saved_state() -> SavedState {
     if let Some(path) = state_file_path() {
         if path.exists() {
@@ -223,12 +236,36 @@ fn load_saved_state() -> SavedState {
     SavedState::default()
 }
 
+fn load_liked_songs() -> Vec<SongResult> {
+    if let Some(path) = liked_file_path() {
+        if path.exists() {
+            if let Ok(content) = fs::read_to_string(&path) {
+                if let Ok(songs) = serde_json::from_str(&content) {
+                    return songs;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn save_state(state: &SavedState) {
     if let Some(path) = state_file_path() {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(content) = toml::to_string_pretty(state) {
+            let _ = fs::write(path, content);
+        }
+    }
+}
+
+fn save_liked_songs(songs: &[SongResult]) {
+    if let Some(path) = liked_file_path() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(content) = serde_json::to_string_pretty(songs) {
             let _ = fs::write(path, content);
         }
     }
@@ -338,7 +375,7 @@ fn execute_play(
         let client_clone = state.client.clone();
         let history_clone = state.play_history.clone();
         let tx_rec = tx.clone();
-        let limit = state.config.search_limit;
+        let limit = state.config.recommendation_limit;
         
         state.rec_task = Some(tokio::spawn(async move {
             if let Ok(queue) = client_clone.fetch_watch_queue(&track_id).await {
@@ -383,6 +420,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let config = load_config();
     let saved_state = load_saved_state();
+    let liked_songs = load_liked_songs();
     
     let music_client = Arc::new(MusicClient::new().init().await.map_err(|e| e.to_string())?);
 
@@ -416,11 +454,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         input_text: String::new(),
         search_results: Vec::new(),
         cached_list_strings: Vec::new(),
-        status_msg: format!("SYS_STATUS: READY. [CONFIG LIMIT: {}] Press 'i' or 'Tab' to search, 'q' to quit.", config.search_limit),
+        status_msg: format!("SYS_STATUS: READY. [LIMIT: {}] Press 'i' to search, ':' for commands.", config.search_limit),
         config,
         list_state: ListState::default(),
         mpv,
         saved_state,
+        liked_songs,
         picker,
         client: music_client,
         current_track_id: None,
@@ -494,7 +533,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             } else if elapsed >= Duration::from_millis(300) {
                 if let Some(id) = &state.preview_target_id {
                     if state.preview_task.is_none() && state.preview_art.is_none() {
-                        if let Some(track) = state.search_results.iter().find(|t| &t.id == id) {
+                        if let Some(track) = state.search_results.iter().find(|t| &t.id == id && !id.is_empty()) {
                             if let Some(url) = &track.artwork_url {
                                 state.preview_task = Some(fetch_preview_art(id.clone(), url.clone(), tx.clone()));
                             }
@@ -517,17 +556,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         state.list_state.select(Some(0));
                         state.last_nav_time = Some(Instant::now());
                         
-                        if let Some(task) = state.preview_task.take() {
-                            task.abort();
-                        }
+                        if let Some(task) = state.preview_task.take() { task.abort(); }
                         state.preview_art = None;
                         state.preview_target_id = Some(state.search_results[0].id.clone());
                     } else {
                         state.list_state.select(None);
                         state.last_nav_time = None;
-                        if let Some(task) = state.preview_task.take() {
-                            task.abort();
-                        }
+                        if let Some(task) = state.preview_task.take() { task.abort(); }
                         state.preview_art = None;
                         state.preview_target_id = None;
                     }
@@ -535,6 +570,30 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 }
                 AppEvent::SearchError(err) => {
                     state.status_msg = format!("SYS_ERR: {}", err);
+                }
+                AppEvent::CommandCompleted(msg, results) => {
+                    state.search_results = results;
+                    state.cached_list_strings = state.search_results.iter()
+                        .map(|res| format!(" {} // {}", res.title, res.artist))
+                        .collect();
+                    
+                    if !state.search_results.is_empty() {
+                        state.list_state.select(Some(0));
+                        state.last_nav_time = Some(Instant::now());
+                        if let Some(task) = state.preview_task.take() { task.abort(); }
+                        state.preview_art = None;
+                        state.preview_target_id = Some(state.search_results[0].id.clone());
+                    } else {
+                        state.list_state.select(None);
+                        state.last_nav_time = None;
+                        if let Some(task) = state.preview_task.take() { task.abort(); }
+                        state.preview_art = None;
+                        state.preview_target_id = None;
+                    }
+                    state.status_msg = format!("SYS_CMD: {}", msg);
+                }
+                AppEvent::CommandError(err) => {
+                    state.status_msg = format!("SYS_CMD_ERR: {}", err);
                 }
                 AppEvent::PlayingArtLoaded(id, img) => {
                     if Some(&id) == state.current_track_id.as_ref() {
@@ -578,33 +637,60 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     match key.code {
                         KeyCode::Enter => {
                             state.input_mode = false;
-                            state.status_msg = format!("SYS_STATUS: FETCHING DATA FOR '{}'...", state.input_text.to_uppercase());
-                            
-                            let query = state.input_text.clone();
-                            let limit = state.config.search_limit;
-                            let tx_clone = tx.clone();
-                            let client_clone = state.client.clone();
-                            
-                            if let Some(task) = state.search_task.take() {
-                                task.abort();
-                            }
-                            if let Some(task) = state.preview_task.take() {
-                                task.abort();
-                            }
-                            state.preview_art = None;
-                            state.preview_target_id = None;
-                            state.last_nav_time = None;
-                            
-                            state.search_task = Some(tokio::spawn(async move {
-                                match perform_search(client_clone, &query, limit).await {
-                                    Ok(results) => {
-                                        let _ = tx_clone.send(AppEvent::SearchCompleted(results)).await;
+
+                            if state.input_text.starts_with(':') {
+                                let command = state.input_text.trim().to_lowercase();
+                                let tx_clone = tx.clone();
+                                let liked_copy = state.liked_songs.clone();
+
+                                state.status_msg = format!("SYS_STATUS: EXECUTING '{}'...", command);
+
+                                tokio::spawn(async move {
+                                    match command.as_str() {
+                                        ":help" => {
+                                            let docs = vec![
+                                                SongResult { title: ":help".into(), artist: "Displays available commands".into(), id: "".into(), artwork_url: None },
+                                                SongResult { title: ":like | :l | :liked music".into(), artist: "Displays your locally liked songs".into(), id: "".into(), artwork_url: None },
+                                            ];
+                                            let _ = tx_clone.send(AppEvent::CommandCompleted("HELP MENU LOADED".into(), docs)).await;
+                                        }
+                                        ":l" | ":like" | ":liked" | ":liked music" => {
+                                            if liked_copy.is_empty() {
+                                                let _ = tx_clone.send(AppEvent::CommandError("LIKED SONGS LIBRARY IS EMPTY".into())).await;
+                                            } else {
+                                                let _ = tx_clone.send(AppEvent::CommandCompleted("LOCAL LIKED SONGS SYNCED".into(), liked_copy)).await;
+                                            }
+                                        }
+                                        _ => {
+                                            let _ = tx_clone.send(AppEvent::CommandError(format!("UNKNOWN COMMAND: {}", command))).await;
+                                        }
                                     }
-                                    Err(e) => {
-                                        let _ = tx_clone.send(AppEvent::SearchError(e.to_string())).await;
+                                });
+                            } else {
+                                state.status_msg = format!("SYS_STATUS: FETCHING DATA FOR '{}'...", state.input_text.to_uppercase());
+                                
+                                let query = state.input_text.clone();
+                                let limit = state.config.search_limit;
+                                let tx_clone = tx.clone();
+                                let client_clone = state.client.clone();
+                                
+                                if let Some(task) = state.search_task.take() { task.abort(); }
+                                if let Some(task) = state.preview_task.take() { task.abort(); }
+                                state.preview_art = None;
+                                state.preview_target_id = None;
+                                state.last_nav_time = None;
+                                
+                                state.search_task = Some(tokio::spawn(async move {
+                                    match perform_search(client_clone, &query, limit).await {
+                                        Ok(results) => {
+                                            let _ = tx_clone.send(AppEvent::SearchCompleted(results)).await;
+                                        }
+                                        Err(e) => {
+                                            let _ = tx_clone.send(AppEvent::SearchError(e.to_string())).await;
+                                        }
                                     }
-                                }
-                            }));
+                                }));
+                            }
                         }
                         KeyCode::Char(c) => {
                             state.input_text.push(c);
@@ -614,11 +700,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         }
                         KeyCode::Esc => {
                             state.input_mode = false;
-                            state.status_msg = String::from("SYS_STATUS: SEARCH ABORTED.");
+                            state.status_msg = String::from("SYS_STATUS: INPUT ABORTED.");
                         }
                         KeyCode::Tab => {
                             state.input_mode = false;
-                            state.status_msg = String::from("SYS_STATUS: RESULTS FOCUSED. Press 'Tab' or 'i' to search.");
+                            state.status_msg = String::from("SYS_STATUS: RESULTS FOCUSED. Press 'Tab', 'i' or ':' to search.");
                         }
                         _ => {}
                     }
@@ -633,13 +719,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             state.preview_art = None;
                             break;
                         }
-                        KeyCode::Char('i') => {
+                        KeyCode::Char('i') | KeyCode::Char(':') => {
                             state.input_mode = true;
-                            state.status_msg = String::from("SYS_STATUS: INPUT MODE ACTIVE. TYPE QUERY...");
+                            if let KeyCode::Char(':') = key.code {
+                                state.input_text = String::from(":");
+                            } else {
+                                state.input_text.clear();
+                            }
+                            state.status_msg = String::from("SYS_STATUS: INPUT MODE ACTIVE.");
                         }
                         KeyCode::Tab => {
                             state.input_mode = true;
-                            state.status_msg = String::from("SYS_STATUS: INPUT MODE ACTIVE. TYPE QUERY...");
+                            state.status_msg = String::from("SYS_STATUS: INPUT MODE ACTIVE.");
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
                             if !state.search_results.is_empty() {
@@ -686,7 +777,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         KeyCode::Enter => {
                             if let Some(i) = state.list_state.selected() {
                                 if let Some(track) = state.search_results.get(i).cloned() {
-                                    execute_play(&mut state, track, tx.clone(), false, false);
+                                    if !track.id.is_empty() {
+                                        execute_play(&mut state, track, tx.clone(), false, false);
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Char(c) if c == state.config.like_bind => {
+                            let target_track = if let Some(i) = state.list_state.selected() {
+                                state.search_results.get(i).cloned()
+                            } else {
+                                state.saved_state.last_track.clone()
+                            };
+
+                            if let Some(track) = target_track {
+                                if !track.id.is_empty() {
+                                    if let Some(idx) = state.liked_songs.iter().position(|s| s.id == track.id) {
+                                        state.liked_songs.remove(idx);
+                                        state.status_msg = format!("SYS_STATUS: UNLIKED '{}'", track.title);
+                                    } else {
+                                        state.liked_songs.push(track.clone());
+                                        state.status_msg = format!("SYS_STATUS: LIKED '{}'", track.title);
+                                    }
+                                    save_liked_songs(&state.liked_songs);
                                 }
                             }
                         }
@@ -834,7 +947,7 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
     let search_display = if state.input_mode {
         format!("> {}█", state.input_text)
     } else if state.input_text.is_empty() {
-        String::from("> AWAITING QUERY... (Press 'i' or 'Tab')")
+        String::from("> AWAITING QUERY... (Press 'i' or ':')")
     } else {
         format!("> {}", state.input_text)
     };
@@ -850,7 +963,7 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         .block(Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .title(" Search ")
+            .title(" Search / Command ")
             .title_alignment(Alignment::Center)
             .border_style(search_border_style));
     f.render_widget(search_box, left_layout[0]);
@@ -863,11 +976,18 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
 
     let left_pane_width = (size.width * 60 / 100).saturating_sub(6) as usize; 
 
-    let list_items: Vec<ListItem> = state.cached_list_strings.iter().map(|s| {
+    let list_items: Vec<ListItem> = state.cached_list_strings.iter().enumerate().map(|(i, s)| {
         let mut lines = Vec::new();
         let mut current_line = String::new();
         
-        for word in s.split_whitespace() {
+        let mut text_content = s.clone();
+        if let Some(track) = state.search_results.get(i) {
+            if state.liked_songs.iter().any(|liked| liked.id == track.id && !track.id.is_empty()) {
+                text_content = format!("♥ {}", s);
+            }
+        }
+
+        for word in text_content.split_whitespace() {
             if current_line.len() + word.len() + 1 > left_pane_width {
                 if !current_line.is_empty() {
                     lines.push(Line::from(current_line.clone()));
@@ -1007,7 +1127,13 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
 
     let track_info = match display_track {
         Some(track) => {
-            let label = if is_preview { "PREVIEW" } else { "NOW PLAYING" };
+            let mut label = if is_preview { "PREVIEW" } else { "NOW PLAYING" };
+            
+            // Show a heart if the currently displayed track is liked
+            if state.liked_songs.iter().any(|liked| liked.id == track.id && !track.id.is_empty()) {
+                label = if is_preview { "♥ PREVIEW" } else { "♥ NOW PLAYING" };
+            }
+            
             let mut lines = vec![
                 Line::from(Span::styled(format!("[{}]", label), Style::default().fg(state.theme.accent).add_modifier(Modifier::BOLD))),
             ];
