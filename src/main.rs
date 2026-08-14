@@ -750,7 +750,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
             if state.liked_loaded
                 && state.active_list != ActiveList::Liked
-                && state.liked_last_used.elapsed() >= Duration::from_secs(300)
+                && state.liked_last_used.elapsed() >= Duration::from_secs(30)
             {
                 state.liked_songs = Vec::new();
                 state.liked_loaded = false;
@@ -808,16 +808,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     String::from("[PLAYBACK] Ignoring replacement EOF event");
                             }
                         }
-                        1 => { /* Reason 1 is 'Replaced'. Safely ignore this when skipping tracks. */ }
+                        1 | 2 => { 
+                            // Reason 1 (Replaced) and Reason 2 (Stopped/Aborted) happen when 
+                            // MPV replaces an old track. We MUST ignore them so they don't 
+                            // trigger false retries!
+                        }
                         reason_code => {
-                            // This catches Reason 4 (Error) AND Reason 2 (Aborted by yt-dlp)
                             if state.playback_state == PlaybackState::Loading
                                 || state.playback_state == PlaybackState::Playing
                             {
-                                if reason_code == 4
-                                    || (reason_code == 2
-                                        && state.playback_state == PlaybackState::Loading)
-                                {
+                                // ONLY trigger retries on hard stream errors (4)
+                                if reason_code == 4 {
                                     if state.retry_count < 3 {
                                         state.retry_count += 1;
                                         state.status_msg = format!(
@@ -865,23 +866,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     }
                     _ => {}
                 }
-            }
-        }
-
-        if replay_current {
-            if let Some(curr) = state.saved_state.last_track.clone() {
-                execute_play(&mut state, curr, tx.clone(), true, false);
-            }
-        } else if auto_advance {
-            if let Some(next) = state.upcoming_track.clone() {
-                execute_play(&mut state, next, tx.clone(), false, false);
-            } else {
-                state.pending_auto_advance = true;
-                state.status_msg = String::from("[PLAYBACK] Waiting for next track to load...");
-            }
-        } else if trigger_pending {
-            if let Some(next) = state.upcoming_track.clone() {
-                execute_play(&mut state, next, tx.clone(), false, false);
             }
         }
 
@@ -993,6 +977,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         );
                     }
                 }
+            }
+        }
+
+        if replay_current {
+            if let Some(curr) = state.saved_state.last_track.clone() {
+                execute_play(&mut state, curr, tx.clone(), true, false);
+            }
+        } else if auto_advance {
+            if let Some(next) = state.upcoming_track.clone() {
+                execute_play(&mut state, next, tx.clone(), false, false);
+            } else {
+                state.pending_auto_advance = true;
+                state.status_msg = String::from("[PLAYBACK] Waiting for next track to load...");
+            }
+        } else if trigger_pending {
+            if let Some(next) = state.upcoming_track.clone() {
+                execute_play(&mut state, next, tx.clone(), false, false);
             }
         }
 
@@ -1159,7 +1160,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         KeyCode::Tab => {
                             state.input_mode = false;
                             state.status_msg = String::from(
-                                "SYS_STATUS: RESULTS FOCUSED. Press 'Tab', 'i' or ':' to search.",
+                                "SYS_STATUS: RESULTS Focused. Press 'Tab', 'i' or ':' to search.",
                             );
                         }
                         _ => {}
