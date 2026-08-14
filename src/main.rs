@@ -1,7 +1,9 @@
 use crossterm::{
     event::{self, Event, KeyCode},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle}, 
+    terminal::{
+        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
+    },
 };
 use directories::ProjectDirs;
 use image::DynamicImage;
@@ -22,8 +24,8 @@ use std::{
     error::Error,
     fs, io,
     path::PathBuf,
-    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::mpsc;
@@ -160,18 +162,26 @@ fn extract_color(json: &str, key: &str) -> Option<Color> {
 fn load_pywal_theme() -> Option<(AppTheme, SystemTime)> {
     let home = std::env::var("HOME").ok()?;
     let wal_path = PathBuf::from(home).join(".cache/wal/colors.json");
-    
+
     let metadata = fs::metadata(&wal_path).ok()?;
     let mtime = metadata.modified().ok()?;
-    
+
     let content = fs::read_to_string(&wal_path).ok()?;
-    
+
     let background = Color::Reset;
     let foreground = extract_color(&content, "foreground").unwrap_or(Color::White);
     let primary = extract_color(&content, "color2").unwrap_or(Color::Cyan);
     let accent = extract_color(&content, "color6").unwrap_or(Color::Yellow);
-    
-    Some((AppTheme { background, foreground, primary, accent }, mtime))
+
+    Some((
+        AppTheme {
+            background,
+            foreground,
+            primary,
+            accent,
+        },
+        mtime,
+    ))
 }
 
 struct AppState {
@@ -179,11 +189,11 @@ struct AppState {
     input_text: String,
     search_results: Vec<SongResult>,
     active_list: ActiveList,
-    
+
     needs_list_rebuild: bool,
     cached_list_width: usize,
     cached_list_text: Vec<String>,
-    
+
     status_msg: String,
     config: AppConfig,
     list_state: ListState,
@@ -192,7 +202,7 @@ struct AppState {
     liked_songs: Vec<SongResult>,
     liked_loaded: bool,
     liked_last_used: Instant,
-    liked_ids: HashSet<String>, 
+    liked_ids: HashSet<String>,
     picker: Picker,
     client: Arc<MusicClient>,
     current_track_id: Option<String>,
@@ -218,6 +228,9 @@ struct AppState {
     last_theme_check: Instant,
     preview_gen: Arc<AtomicU64>,
     playing_gen: Arc<AtomicU64>,
+    pending_auto_advance: bool,
+    retry_count: u8,
+    load_start_time: Option<Instant>,
 }
 
 impl AppState {
@@ -242,7 +255,9 @@ impl AppState {
     }
 
     fn clear_preview(&mut self) {
-        if let Some(task) = self.preview_task.take() { task.abort(); }
+        if let Some(task) = self.preview_task.take() {
+            task.abort();
+        }
         self.preview_art = None;
         self.last_nav_time = None;
         self.preview_target_id = None;
@@ -251,7 +266,9 @@ impl AppState {
     }
 
     fn update_selection_and_preview(&mut self) {
-        let new_target_id = self.list_state.selected()
+        let new_target_id = self
+            .list_state
+            .selected()
             .and_then(|i| self.active_results().get(i))
             .map(|t| t.id.clone());
 
@@ -259,7 +276,9 @@ impl AppState {
             self.preview_target_id = new_target_id;
             self.preview_requested = false;
             self.preview_gen.fetch_add(1, Ordering::Relaxed);
-            if let Some(task) = self.preview_task.take() { task.abort(); }
+            if let Some(task) = self.preview_task.take() {
+                task.abort();
+            }
             self.preview_art = None;
         }
 
@@ -350,7 +369,7 @@ fn save_liked_songs(songs: &[SongResult]) {
 fn process_artwork(mut img: DynamicImage) -> DynamicImage {
     let w = img.width();
     let h = img.height();
-    
+
     if w != h {
         let art_dim = if (w * 3).abs_diff(h * 4) <= 10 {
             w * 9 / 16
@@ -359,42 +378,55 @@ fn process_artwork(mut img: DynamicImage) -> DynamicImage {
         } else {
             w.min(h)
         };
-        
+
         let x = (w - art_dim) / 2;
         let y = (h - art_dim) / 2;
         img = img.crop_imm(x, y, art_dim, art_dim);
     }
-    
+
     img.resize_exact(256, 256, image::imageops::FilterType::Triangle)
 }
 
 fn fetch_playing_art(
-    track_id: String, 
-    url: String, 
+    track_id: String,
+    url: String,
     tx: mpsc::Sender<AppEvent>,
     gen_tracker: Arc<AtomicU64>,
-    my_gen: u64
+    my_gen: u64,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if gen_tracker.load(Ordering::Relaxed) != my_gen { return; }
-        
+        if gen_tracker.load(Ordering::Relaxed) != my_gen {
+            return;
+        }
+
         if let Ok(resp) = reqwest::get(&url).await {
-            if gen_tracker.load(Ordering::Relaxed) != my_gen { return; }
-            
+            if gen_tracker.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+
             if let Ok(bytes) = resp.bytes().await {
-                if gen_tracker.load(Ordering::Relaxed) != my_gen { return; }
-                
+                if gen_tracker.load(Ordering::Relaxed) != my_gen {
+                    return;
+                }
+
                 let gen_clone = gen_tracker.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    if gen_clone.load(Ordering::Relaxed) != my_gen { return None; }
+                    if gen_clone.load(Ordering::Relaxed) != my_gen {
+                        return None;
+                    }
                     let img = image::load_from_memory(&bytes).ok()?;
-                    if gen_clone.load(Ordering::Relaxed) != my_gen { return None; }
+                    if gen_clone.load(Ordering::Relaxed) != my_gen {
+                        return None;
+                    }
                     Some(process_artwork(img))
-                }).await;
+                })
+                .await;
 
                 if let Ok(Some(processed)) = result {
                     if gen_tracker.load(Ordering::Relaxed) == my_gen {
-                        let _ = tx.send(AppEvent::PlayingArtLoaded(track_id, processed)).await;
+                        let _ = tx
+                            .send(AppEvent::PlayingArtLoaded(track_id, processed))
+                            .await;
                     }
                 }
             }
@@ -403,32 +435,45 @@ fn fetch_playing_art(
 }
 
 fn fetch_preview_art(
-    track_id: String, 
-    url: String, 
+    track_id: String,
+    url: String,
     tx: mpsc::Sender<AppEvent>,
     gen_tracker: Arc<AtomicU64>,
-    my_gen: u64
+    my_gen: u64,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if gen_tracker.load(Ordering::Relaxed) != my_gen { return; }
-        
+        if gen_tracker.load(Ordering::Relaxed) != my_gen {
+            return;
+        }
+
         if let Ok(resp) = reqwest::get(&url).await {
-            if gen_tracker.load(Ordering::Relaxed) != my_gen { return; }
-            
+            if gen_tracker.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+
             if let Ok(bytes) = resp.bytes().await {
-                if gen_tracker.load(Ordering::Relaxed) != my_gen { return; }
-                
+                if gen_tracker.load(Ordering::Relaxed) != my_gen {
+                    return;
+                }
+
                 let gen_clone = gen_tracker.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    if gen_clone.load(Ordering::Relaxed) != my_gen { return None; }
+                    if gen_clone.load(Ordering::Relaxed) != my_gen {
+                        return None;
+                    }
                     let img = image::load_from_memory(&bytes).ok()?;
-                    if gen_clone.load(Ordering::Relaxed) != my_gen { return None; }
+                    if gen_clone.load(Ordering::Relaxed) != my_gen {
+                        return None;
+                    }
                     Some(process_artwork(img))
-                }).await;
+                })
+                .await;
 
                 if let Ok(Some(processed)) = result {
                     if gen_tracker.load(Ordering::Relaxed) == my_gen {
-                        let _ = tx.send(AppEvent::PreviewArtLoaded(track_id, processed)).await;
+                        let _ = tx
+                            .send(AppEvent::PreviewArtLoaded(track_id, processed))
+                            .await;
                     }
                 }
             }
@@ -443,13 +488,14 @@ fn execute_play(
     is_back: bool,
     start_paused: bool,
 ) {
+    state.pending_auto_advance = false;
     let mut reused_art = None;
     if let Some(target_id) = &state.preview_target_id {
         if target_id == &track.id {
             reused_art = state.preview_art.take();
         }
     }
-    
+
     state.clear_preview();
 
     if !is_back {
@@ -460,7 +506,7 @@ fn execute_play(
             }
         }
     }
-    
+
     let track_id = track.id.clone();
     if !state.play_history.contains(&track_id) {
         if state.play_history_queue.len() == 500 {
@@ -474,9 +520,11 @@ fn execute_play(
 
     state.status_msg = format!("[PLAYBACK] Requested: {} | id={}", track.title, track.id);
     let url = format!("https://www.youtube.com/watch?v={}", track.id);
-    
+
     state.playback_state = PlaybackState::Loading;
-    
+    state.retry_count = 0;
+    state.load_start_time = Some(Instant::now());
+
     if let Err(e) = state.mpv.command("loadfile", &[&url, "replace"]) {
         state.status_msg = format!("[PLAYBACK] Playback failed: {}", e);
         state.playback_state = PlaybackState::Failed;
@@ -484,30 +532,40 @@ fn execute_play(
         let _ = state.mpv.set_property("pause", start_paused);
         state.saved_state.last_track = Some(track.clone());
         save_state(&state.saved_state);
-        
-        if let Some(task) = state.playing_task.take() { task.abort(); }
-        if let Some(task) = state.rec_task.take() { task.abort(); }
-        
-        state.playing_art = None; 
+
+        if let Some(task) = state.playing_task.take() {
+            task.abort();
+        }
+        if let Some(task) = state.rec_task.take() {
+            task.abort();
+        }
+
+        state.playing_art = None;
         state.upcoming_track = None;
         state.current_track_id = Some(track.id.clone());
-        
+
         state.playing_gen.fetch_add(1, Ordering::Relaxed);
         let my_gen = state.playing_gen.load(Ordering::Relaxed);
-        
+
         if let Some(protocol) = reused_art {
             state.playing_art = Some(protocol);
         } else if let Some(art_url) = &track.artwork_url {
-            state.playing_task = Some(fetch_playing_art(track.id.clone(), art_url.clone(), tx.clone(), state.playing_gen.clone(), my_gen));
+            state.playing_task = Some(fetch_playing_art(
+                track.id.clone(),
+                art_url.clone(),
+                tx.clone(),
+                state.playing_gen.clone(),
+                my_gen,
+            ));
         }
-        
+
         let limit = state.config.recommendation_limit;
         if limit > 0 {
             let client_clone = state.client.clone();
             let history_clone = state.play_history.clone();
             let tx_rec = tx.clone();
             let source_track_id = track.id.clone();
-            
+
             state.rec_task = Some(tokio::spawn(async move {
                 if let Ok(queue) = client_clone.fetch_watch_queue(&source_track_id).await {
                     let mut recs = Vec::new();
@@ -515,18 +573,24 @@ fn execute_play(
                         if recs.len() >= limit {
                             break;
                         }
-                        let vid = item.video_id; 
+                        let vid = item.video_id;
                         if !history_clone.contains(&vid) {
-                            let artwork_url = item.thumbnails.into_iter().max_by_key(|t| t.width).map(|t| {
-                                let mut url = t.url;
-                                if url.contains("ggpht.com") || url.contains("googleusercontent.com") {
-                                    if let Some(idx) = url.find('=') {
-                                        url.truncate(idx);
+                            let artwork_url = item
+                                .thumbnails
+                                .into_iter()
+                                .max_by_key(|t| t.width)
+                                .map(|t| {
+                                    let mut url = t.url;
+                                    if url.contains("ggpht.com")
+                                        || url.contains("googleusercontent.com")
+                                    {
+                                        if let Some(idx) = url.find('=') {
+                                            url.truncate(idx);
+                                        }
+                                        url.push_str("=w400-h400-l90-rj");
                                     }
-                                    url.push_str("=w400-h400-l90-rj");
-                                }
-                                url
-                            });
+                                    url
+                                });
                             recs.push(SongResult {
                                 title: item.title,
                                 artist: item.artists.name,
@@ -535,7 +599,13 @@ fn execute_play(
                             });
                         }
                     }
-                    let _ = tx_rec.send(AppEvent::RecommendationsLoaded(source_track_id, recs)).await;
+                    let _ = tx_rec
+                        .send(AppEvent::RecommendationsLoaded(source_track_id, recs))
+                        .await;
+                } else {
+                    let _ = tx_rec
+                        .send(AppEvent::RecommendationsLoaded(source_track_id, Vec::new()))
+                        .await;
                 }
             }));
         }
@@ -552,10 +622,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let config = load_config();
     let saved_state = load_saved_state();
-    
+
     let temp_liked = load_liked_songs();
     let liked_ids: HashSet<String> = temp_liked.into_iter().map(|s| s.id).collect();
-    
+
     let music_client = Arc::new(MusicClient::new().init().await.map_err(|e| e.to_string())?);
 
     let mpv = Mpv::new()?;
@@ -575,7 +645,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let (tx, mut rx) = mpsc::channel::<AppEvent>(8);
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)));
-    
+
     let mut initial_theme = AppTheme::default();
     let mut initial_mtime = None;
     if let Some((theme, mtime)) = load_pywal_theme() {
@@ -588,22 +658,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
         input_text: String::new(),
         search_results: Vec::new(),
         active_list: ActiveList::Search,
-        
+
         needs_list_rebuild: true,
         cached_list_width: 0,
         cached_list_text: Vec::new(),
-        
-        status_msg: format!("SYS_STATUS: READY. [LIMIT: {}] Press 'i' to search, ':' for commands.", config.search_limit),
+
+        status_msg: format!(
+            "SYS_STATUS: READY. [LIMIT: {}] Press 'i' to search, ':' for commands.",
+            config.search_limit
+        ),
         config,
         list_state: ListState::default(),
         mpv,
         saved_state,
-        
+
         liked_songs: Vec::new(),
         liked_loaded: false,
         liked_last_used: Instant::now(),
         liked_ids,
-        
+
         picker,
         client: music_client,
         current_track_id: None,
@@ -629,18 +702,41 @@ async fn main() -> Result<(), Box<dyn Error>> {
         last_theme_check: Instant::now(),
         preview_gen: Arc::new(AtomicU64::new(0)),
         playing_gen: Arc::new(AtomicU64::new(0)),
+        pending_auto_advance: false,
+        retry_count: 0,
+        load_start_time: None,
     };
 
     if let Some(track) = state.saved_state.last_track.clone() {
         execute_play(&mut state, track, tx.clone(), false, true);
-        state.status_msg = format!("SYS_STATUS: RESTORED -> {} // {} (PAUSED)", state.saved_state.last_track.as_ref().unwrap().title, state.saved_state.last_track.as_ref().unwrap().artist);
+        state.status_msg = format!(
+            "SYS_STATUS: RESTORED -> {} // {} (PAUSED)",
+            state.saved_state.last_track.as_ref().unwrap().title,
+            state.saved_state.last_track.as_ref().unwrap().artist
+        );
     }
 
     loop {
-        if let Some(task) = &state.preview_task { if task.is_finished() { state.preview_task = None; } }
-        if let Some(task) = &state.playing_task { if task.is_finished() { state.playing_task = None; } }
-        if let Some(task) = &state.search_task { if task.is_finished() { state.search_task = None; } }
-        if let Some(task) = &state.rec_task { if task.is_finished() { state.rec_task = None; } }
+        if let Some(task) = &state.preview_task {
+            if task.is_finished() {
+                state.preview_task = None;
+            }
+        }
+        if let Some(task) = &state.playing_task {
+            if task.is_finished() {
+                state.playing_task = None;
+            }
+        }
+        if let Some(task) = &state.search_task {
+            if task.is_finished() {
+                state.search_task = None;
+            }
+        }
+        if let Some(task) = &state.rec_task {
+            if task.is_finished() {
+                state.rec_task = None;
+            }
+        }
 
         if state.last_theme_check.elapsed() >= Duration::from_secs(2) {
             state.last_theme_check = Instant::now();
@@ -651,10 +747,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     state.status_msg = String::from("SYS_STATUS: PYWAL THEME SYNCED");
                 }
             }
-            
-            if state.liked_loaded 
-                && state.active_list != ActiveList::Liked 
-                && state.liked_last_used.elapsed() >= Duration::from_secs(300) 
+
+            if state.liked_loaded
+                && state.active_list != ActiveList::Liked
+                && state.liked_last_used.elapsed() >= Duration::from_secs(300)
             {
                 state.liked_songs = Vec::new();
                 state.liked_loaded = false;
@@ -663,42 +759,107 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
         let mut auto_advance = false;
         let mut replay_current = false;
+        let mut trigger_pending = false;
 
+        // 1. THE TIMEOUT CHECKER
+        if state.playback_state == PlaybackState::Loading {
+            if let Some(start) = state.load_start_time {
+                if start.elapsed() >= Duration::from_secs(10) {
+                    if state.retry_count < 3 {
+                        state.retry_count += 1;
+                        state.status_msg = format!(
+                            "[PLAYBACK] Fetch timed out. Retrying ({}/3)...",
+                            state.retry_count
+                        );
+                        if let Some(track) = &state.saved_state.last_track {
+                            let url = format!("https://www.youtube.com/watch?v={}", track.id);
+                            let _ = state.mpv.command("loadfile", &[&url, "replace"]);
+                            state.load_start_time = Some(Instant::now());
+                        }
+                    } else {
+                        state.status_msg =
+                            String::from("[PLAYBACK] Track permanently failed. Skipping...");
+                        state.playback_state = PlaybackState::Failed;
+                        state.retry_count = 0;
+                        state.load_start_time = None;
+                        auto_advance = true;
+                    }
+                }
+            }
+        }
+
+        // 2. THE EXPANDED EVENT LOOP
         while let Some(event_result) = state.mpv.wait_event(0.0) {
             if let Ok(event) = event_result {
                 match event {
-                    libmpv2::events::Event::EndFile(reason) => {
-                        match reason {
-                            0 => {
-                                if state.playback_state == PlaybackState::Playing {
-                                    state.status_msg = String::from("[PLAYBACK] Normal EOF → auto-advancing");
-                                    state.playback_state = PlaybackState::Idle;
-                                    if state.repeating {
-                                        replay_current = true;
+                    libmpv2::events::Event::EndFile(reason) => match reason {
+                        0 => {
+                            if state.playback_state == PlaybackState::Playing {
+                                state.status_msg =
+                                    String::from("[PLAYBACK] Normal EOF → auto-advancing");
+                                state.playback_state = PlaybackState::Idle;
+                                if state.repeating {
+                                    replay_current = true;
+                                } else {
+                                    auto_advance = true;
+                                }
+                            } else {
+                                state.status_msg =
+                                    String::from("[PLAYBACK] Ignoring replacement EOF event");
+                            }
+                        }
+                        1 => { /* Reason 1 is 'Replaced'. Safely ignore this when skipping tracks. */ }
+                        reason_code => {
+                            // This catches Reason 4 (Error) AND Reason 2 (Aborted by yt-dlp)
+                            if state.playback_state == PlaybackState::Loading
+                                || state.playback_state == PlaybackState::Playing
+                            {
+                                if reason_code == 4
+                                    || (reason_code == 2
+                                        && state.playback_state == PlaybackState::Loading)
+                                {
+                                    if state.retry_count < 3 {
+                                        state.retry_count += 1;
+                                        state.status_msg = format!(
+                                            "[PLAYBACK] Stream failed. Retrying ({}/3)...",
+                                            state.retry_count
+                                        );
+
+                                        if let Some(track) = &state.saved_state.last_track {
+                                            let url = format!(
+                                                "https://www.youtube.com/watch?v={}",
+                                                track.id
+                                            );
+                                            let _ =
+                                                state.mpv.command("loadfile", &[&url, "replace"]);
+                                            state.playback_state = PlaybackState::Loading;
+                                            state.load_start_time = Some(Instant::now());
+                                        }
                                     } else {
+                                        state.status_msg = String::from(
+                                            "[PLAYBACK] Stream permanently failed. Skipping...",
+                                        );
+                                        state.playback_state = PlaybackState::Failed;
+                                        state.retry_count = 0;
+                                        state.load_start_time = None;
                                         auto_advance = true;
                                     }
-                                } else {
-                                    state.status_msg = String::from("[PLAYBACK] Ignoring replacement EOF event");
-                                }
-                            }
-                            4 => {
-                                state.status_msg = String::from("[PLAYBACK] Playback failed: stream error");
-                                state.playback_state = PlaybackState::Failed;
-                            }
-                            _ => {
-                                if state.playback_state == PlaybackState::Playing {
-                                    state.status_msg = String::from("[PLAYBACK] Playback stopped manually");
+                                } else if state.playback_state == PlaybackState::Playing {
+                                    state.status_msg =
+                                        String::from("[PLAYBACK] Playback stopped manually");
                                     state.playback_state = PlaybackState::Idle;
                                 }
                             }
                         }
-                    }
+                    },
                     libmpv2::events::Event::FileLoaded => {
                         if state.playback_state == PlaybackState::Loading {
                             state.playback_state = PlaybackState::Playing;
+                            state.retry_count = 0;
+                            state.load_start_time = None;
                             if let Some(ref id) = state.current_track_id {
-                                state.status_msg = format!("[PLAYBACK] File loaded successfully: id={}", id);
+                                state.status_msg =
+                                    format!("[PLAYBACK] File loaded successfully: id={}", id);
                             }
                         }
                     }
@@ -714,26 +875,40 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } else if auto_advance {
             if let Some(next) = state.upcoming_track.clone() {
                 execute_play(&mut state, next, tx.clone(), false, false);
+            } else {
+                state.pending_auto_advance = true;
+                state.status_msg = String::from("[PLAYBACK] Waiting for next track to load...");
+            }
+        } else if trigger_pending {
+            if let Some(next) = state.upcoming_track.clone() {
+                execute_play(&mut state, next, tx.clone(), false, false);
             }
         }
 
         if let Some(nav_time) = state.last_nav_time {
             let elapsed = nav_time.elapsed();
-            
+
             if elapsed >= Duration::from_secs(5) {
                 state.clear_preview();
             } else if elapsed >= Duration::from_millis(300) {
                 if !state.preview_requested {
                     if let Some(id) = &state.preview_target_id {
                         state.preview_requested = true;
-                        let track_match = state.active_results()
+                        let track_match = state
+                            .active_results()
                             .iter()
                             .find(|t| &t.id == id && !id.is_empty())
                             .and_then(|track| track.artwork_url.clone());
-                            
+
                         if let Some(url) = track_match {
                             let my_gen = state.preview_gen.load(Ordering::Relaxed);
-                            state.preview_task = Some(fetch_preview_art(id.clone(), url, tx.clone(), state.preview_gen.clone(), my_gen));
+                            state.preview_task = Some(fetch_preview_art(
+                                id.clone(),
+                                url,
+                                tx.clone(),
+                                state.preview_gen.clone(),
+                                my_gen,
+                            ));
                         }
                     }
                 }
@@ -749,7 +924,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     }
                     state.active_list = ActiveList::Liked;
                     state.liked_last_used = Instant::now();
-                    
+
                     state.clamp_selection();
                     state.needs_list_rebuild = true;
                     state.update_selection_and_preview();
@@ -791,17 +966,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     if state.current_track_id.as_deref() == Some(source_id.as_str()) {
                         if !recs.is_empty() {
                             state.upcoming_track = Some(recs[0].clone());
-                            
+
                             state.search_results = recs;
                             if state.active_list == ActiveList::Search {
                                 state.needs_list_rebuild = true;
                                 state.clamp_selection();
                                 state.update_selection_and_preview();
                             }
-                            state.status_msg = String::from("SYS_STATUS: RECOMMENDATIONS LOADED.");
+
+                            if state.pending_auto_advance {
+                                state.pending_auto_advance = false;
+                                trigger_pending = true;
+                            } else {
+                                state.status_msg =
+                                    String::from("SYS_STATUS: RECOMMENDATIONS LOADED.");
+                            }
+                        } else if state.pending_auto_advance {
+                            state.pending_auto_advance = false;
+                            state.status_msg =
+                                String::from("SYS_ERR: AUTOPLAY FAILED (NO RECOMMENDATIONS)");
                         }
                     } else {
-                        state.status_msg = format!("[PLAYBACK] Ignored stale recommendations for id={}", source_id);
+                        state.status_msg = format!(
+                            "[PLAYBACK] Ignored stale recommendations for id={}",
+                            source_id
+                        );
                     }
                 }
             }
@@ -826,7 +1015,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 let current_track_id = state.current_track_id.clone();
                                 let rec_limit = state.config.recommendation_limit;
 
-                                state.status_msg = format!("SYS_STATUS: EXECUTING '{}'...", command);
+                                state.status_msg =
+                                    format!("SYS_STATUS: EXECUTING '{}'...", command);
 
                                 tokio::spawn(async move {
                                     match command.as_str() {
@@ -836,32 +1026,55 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                                 SongResult { title: ":like | :l | :liked music".into(), artist: "Displays your locally liked songs".into(), id: "".into(), artwork_url: None },
                                                 SongResult { title: ":rec | :recommendation".into(), artist: "Displays raw recommendations for the current track".into(), id: "".into(), artwork_url: None },
                                             ];
-                                            let _ = tx_clone.send(AppEvent::CommandCompleted("HELP MENU LOADED".into(), docs)).await;
+                                            let _ = tx_clone
+                                                .send(AppEvent::CommandCompleted(
+                                                    "HELP MENU LOADED".into(),
+                                                    docs,
+                                                ))
+                                                .await;
                                         }
                                         ":l" | ":like" | ":liked" | ":liked music" => {
                                             let _ = tx_clone.send(AppEvent::ShowLikedSongs).await;
                                         }
                                         ":rec" | ":recommendation" => {
                                             if rec_limit == 0 {
-                                                let _ = tx_clone.send(AppEvent::CommandError("RECOMMENDATIONS DISABLED (limit = 0)".into())).await;
+                                                let _ = tx_clone
+                                                    .send(AppEvent::CommandError(
+                                                        "RECOMMENDATIONS DISABLED (limit = 0)"
+                                                            .into(),
+                                                    ))
+                                                    .await;
                                             } else if let Some(track_id) = current_track_id {
-                                                if let Ok(queue) = client_clone.fetch_watch_queue(&track_id).await {
+                                                if let Ok(queue) =
+                                                    client_clone.fetch_watch_queue(&track_id).await
+                                                {
                                                     let mut recs = Vec::new();
                                                     for item in queue {
                                                         if recs.len() >= rec_limit {
                                                             break;
                                                         }
                                                         let vid = item.video_id;
-                                                        let artwork_url = item.thumbnails.into_iter().max_by_key(|t| t.width).map(|t| {
-                                                            let mut url = t.url;
-                                                            if url.contains("ggpht.com") || url.contains("googleusercontent.com") {
-                                                                if let Some(idx) = url.find('=') {
-                                                                    url.truncate(idx);
+                                                        let artwork_url = item
+                                                            .thumbnails
+                                                            .into_iter()
+                                                            .max_by_key(|t| t.width)
+                                                            .map(|t| {
+                                                                let mut url = t.url;
+                                                                if url.contains("ggpht.com")
+                                                                    || url.contains(
+                                                                        "googleusercontent.com",
+                                                                    )
+                                                                {
+                                                                    if let Some(idx) = url.find('=')
+                                                                    {
+                                                                        url.truncate(idx);
+                                                                    }
+                                                                    url.push_str(
+                                                                        "=w400-h400-l90-rj",
+                                                                    );
                                                                 }
-                                                                url.push_str("=w400-h400-l90-rj");
-                                                            }
-                                                            url
-                                                        });
+                                                                url
+                                                            });
                                                         recs.push(SongResult {
                                                             title: item.title,
                                                             artist: item.artists.name,
@@ -869,37 +1082,65 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                                             artwork_url,
                                                         });
                                                     }
-                                                    let _ = tx_clone.send(AppEvent::CommandCompleted("RAW RECOMMENDATIONS LOADED".into(), recs)).await;
+                                                    let _ = tx_clone
+                                                        .send(AppEvent::CommandCompleted(
+                                                            "RAW RECOMMENDATIONS LOADED".into(),
+                                                            recs,
+                                                        ))
+                                                        .await;
                                                 } else {
-                                                    let _ = tx_clone.send(AppEvent::CommandError("FAILED TO FETCH RECOMMENDATIONS".into())).await;
+                                                    let _ = tx_clone
+                                                        .send(AppEvent::CommandError(
+                                                            "FAILED TO FETCH RECOMMENDATIONS"
+                                                                .into(),
+                                                        ))
+                                                        .await;
                                                 }
                                             } else {
-                                                let _ = tx_clone.send(AppEvent::CommandError("NO TRACK CURRENTLY PLAYING".into())).await;
+                                                let _ = tx_clone
+                                                    .send(AppEvent::CommandError(
+                                                        "NO TRACK CURRENTLY PLAYING".into(),
+                                                    ))
+                                                    .await;
                                             }
                                         }
                                         _ => {
-                                            let _ = tx_clone.send(AppEvent::CommandError(format!("UNKNOWN COMMAND: {}", command))).await;
+                                            let _ = tx_clone
+                                                .send(AppEvent::CommandError(format!(
+                                                    "UNKNOWN COMMAND: {}",
+                                                    command
+                                                )))
+                                                .await;
                                         }
                                     }
                                 });
                             } else {
-                                state.status_msg = format!("SYS_STATUS: FETCHING DATA FOR '{}'...", state.input_text.to_uppercase());
-                                
+                                state.status_msg = format!(
+                                    "SYS_STATUS: FETCHING DATA FOR '{}'...",
+                                    state.input_text.to_uppercase()
+                                );
+
                                 let query = state.input_text.clone();
                                 let limit = state.config.search_limit;
                                 let tx_clone = tx.clone();
                                 let client_clone = state.client.clone();
-                                
-                                if let Some(task) = state.search_task.take() { task.abort(); }
+
+                                if let Some(task) = state.search_task.take() {
+                                    task.abort();
+                                }
                                 state.clear_preview();
-                                
+
                                 state.search_task = Some(tokio::spawn(async move {
                                     match perform_search(client_clone, &query, limit).await {
                                         Ok(results) => {
-                                            let _ = tx_clone.send(AppEvent::SearchCompleted(results)).await;
+                                            let _ = tx_clone
+                                                .send(AppEvent::SearchCompleted(results))
+                                                .await;
                                         }
                                         Err(e) => {
-                                            let _ = tx_clone.send(AppEvent::SearchError(e.to_string())).await;
+                                            let _ = tx_clone
+                                                .send(AppEvent::SearchError(e.to_string()))
+                                                .await;
                                         }
                                     }
                                 }));
@@ -917,17 +1158,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         }
                         KeyCode::Tab => {
                             state.input_mode = false;
-                            state.status_msg = String::from("SYS_STATUS: RESULTS FOCUSED. Press 'Tab', 'i' or ':' to search.");
+                            state.status_msg = String::from(
+                                "SYS_STATUS: RESULTS FOCUSED. Press 'Tab', 'i' or ':' to search.",
+                            );
                         }
                         _ => {}
                     }
                 } else {
                     match key.code {
                         KeyCode::Char('q') | KeyCode::Esc => {
-                            if let Some(t) = state.search_task.take() { t.abort(); }
-                            if let Some(t) = state.preview_task.take() { t.abort(); }
-                            if let Some(t) = state.playing_task.take() { t.abort(); }
-                            if let Some(t) = state.rec_task.take() { t.abort(); }
+                            if let Some(t) = state.search_task.take() {
+                                t.abort();
+                            }
+                            if let Some(t) = state.preview_task.take() {
+                                t.abort();
+                            }
+                            if let Some(t) = state.playing_task.take() {
+                                t.abort();
+                            }
+                            if let Some(t) = state.rec_task.take() {
+                                t.abort();
+                            }
                             state.playing_art = None;
                             state.preview_art = None;
                             break;
@@ -946,11 +1197,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             state.status_msg = String::from("SYS_STATUS: INPUT MODE ACTIVE.");
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            if state.active_list == ActiveList::Liked { state.liked_last_used = Instant::now(); }
+                            if state.active_list == ActiveList::Liked {
+                                state.liked_last_used = Instant::now();
+                            }
                             if !state.active_results().is_empty() {
                                 let i = match state.list_state.selected() {
                                     Some(i) => {
-                                        if i >= state.active_results().len() - 1 { 0 } else { i + 1 }
+                                        if i >= state.active_results().len() - 1 {
+                                            0
+                                        } else {
+                                            i + 1
+                                        }
                                     }
                                     None => 0,
                                 };
@@ -959,11 +1216,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             }
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
-                            if state.active_list == ActiveList::Liked { state.liked_last_used = Instant::now(); }
+                            if state.active_list == ActiveList::Liked {
+                                state.liked_last_used = Instant::now();
+                            }
                             if !state.active_results().is_empty() {
                                 let i = match state.list_state.selected() {
                                     Some(i) => {
-                                        if i == 0 { state.active_results().len() - 1 } else { i - 1 }
+                                        if i == 0 {
+                                            state.active_results().len() - 1
+                                        } else {
+                                            i - 1
+                                        }
                                     }
                                     None => 0,
                                 };
@@ -972,7 +1235,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             }
                         }
                         KeyCode::Enter => {
-                            if state.active_list == ActiveList::Liked { state.liked_last_used = Instant::now(); }
+                            if state.active_list == ActiveList::Liked {
+                                state.liked_last_used = Instant::now();
+                            }
                             if let Some(i) = state.list_state.selected() {
                                 if let Some(track) = state.active_results().get(i).cloned() {
                                     if !track.id.is_empty() {
@@ -993,27 +1258,34 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                         state.liked_last_used = Instant::now();
 
                                         let mut removed_from_active = false;
-                                        if let Some(idx) = state.liked_songs.iter().position(|s| s.id == track.id) {
+                                        if let Some(idx) =
+                                            state.liked_songs.iter().position(|s| s.id == track.id)
+                                        {
                                             state.liked_songs.remove(idx);
                                             state.liked_ids.remove(&track.id);
-                                            state.status_msg = format!("SYS_STATUS: UNLIKED '{}'", track.title);
+                                            state.status_msg =
+                                                format!("SYS_STATUS: UNLIKED '{}'", track.title);
                                             removed_from_active = true;
                                         } else {
                                             state.liked_songs.push(track.clone());
                                             state.liked_ids.insert(track.id.clone());
-                                            state.status_msg = format!("SYS_STATUS: LIKED '{}'", track.title);
+                                            state.status_msg =
+                                                format!("SYS_STATUS: LIKED '{}'", track.title);
                                         }
                                         save_liked_songs(&state.liked_songs);
                                         state.needs_list_rebuild = true;
-                                        
-                                        if state.active_list == ActiveList::Liked && removed_from_active {
+
+                                        if state.active_list == ActiveList::Liked
+                                            && removed_from_active
+                                        {
                                             state.clamp_selection();
                                             state.update_selection_and_preview();
                                         }
                                     }
                                 }
                             } else {
-                                state.status_msg = String::from("SYS_ERR: NO TRACK HIGHLIGHTED IN LIST");
+                                state.status_msg =
+                                    String::from("SYS_ERR: NO TRACK HIGHLIGHTED IN LIST");
                             }
                         }
                         KeyCode::Char(c) if c == state.config.like_current_bind => {
@@ -1026,33 +1298,45 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     state.liked_last_used = Instant::now();
 
                                     let mut removed_from_active = false;
-                                    if let Some(idx) = state.liked_songs.iter().position(|s| s.id == track.id) {
+                                    if let Some(idx) =
+                                        state.liked_songs.iter().position(|s| s.id == track.id)
+                                    {
                                         state.liked_songs.remove(idx);
                                         state.liked_ids.remove(&track.id);
-                                        state.status_msg = format!("SYS_STATUS: UNLIKED CURRENT PLAYING '{}'", track.title);
+                                        state.status_msg = format!(
+                                            "SYS_STATUS: UNLIKED CURRENT PLAYING '{}'",
+                                            track.title
+                                        );
                                         removed_from_active = true;
                                     } else {
                                         state.liked_songs.push(track.clone());
                                         state.liked_ids.insert(track.id.clone());
-                                        state.status_msg = format!("SYS_STATUS: LIKED CURRENT PLAYING '{}'", track.title);
+                                        state.status_msg = format!(
+                                            "SYS_STATUS: LIKED CURRENT PLAYING '{}'",
+                                            track.title
+                                        );
                                     }
                                     save_liked_songs(&state.liked_songs);
                                     state.needs_list_rebuild = true;
-                                    
-                                    if state.active_list == ActiveList::Liked && removed_from_active {
+
+                                    if state.active_list == ActiveList::Liked && removed_from_active
+                                    {
                                         state.clamp_selection();
                                         state.update_selection_and_preview();
                                     }
                                 }
                             } else {
-                                state.status_msg = String::from("SYS_ERR: NO TRACK CURRENTLY PLAYING");
+                                state.status_msg =
+                                    String::from("SYS_ERR: NO TRACK CURRENTLY PLAYING");
                             }
                         }
                         KeyCode::Char(c) if c == state.config.skip_track_bind => {
                             if let Some(next) = state.upcoming_track.clone() {
                                 execute_play(&mut state, next, tx.clone(), false, false);
                             } else {
-                                state.status_msg = String::from("SYS_STATUS: STILL CALCULATING NEXT TRACK... PLEASE WAIT.");
+                                state.status_msg = String::from(
+                                    "SYS_STATUS: STILL CALCULATING NEXT TRACK... PLEASE WAIT.",
+                                );
                             }
                         }
                         KeyCode::Char(c) if c == state.config.set_next_bind => {
@@ -1061,7 +1345,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 if let Some(track) = track_opt {
                                     let title = track.title.clone();
                                     state.upcoming_track = Some(track);
-                                    state.status_msg = format!("SYS_STATUS: OVERRIDE - QUEUED '{}' NEXT.", title);
+                                    state.status_msg =
+                                        format!("SYS_STATUS: OVERRIDE - QUEUED '{}' NEXT.", title);
                                 }
                             }
                         }
@@ -1069,12 +1354,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             if let Some(prev) = state.previous_tracks.pop() {
                                 execute_play(&mut state, prev, tx.clone(), true, false);
                             } else {
-                                state.status_msg = String::from("SYS_STATUS: NO PREVIOUS TRACK AVAILABLE");
+                                state.status_msg =
+                                    String::from("SYS_STATUS: NO PREVIOUS TRACK AVAILABLE");
                             }
                         }
                         KeyCode::Char(c) if c == state.config.repeat_bind => {
                             state.repeating = !state.repeating;
-                            state.status_msg = format!("SYS_STATUS: TRACK REPEAT {}", if state.repeating { "ENABLED" } else { "DISABLED" });
+                            state.status_msg = format!(
+                                "SYS_STATUS: TRACK REPEAT {}",
+                                if state.repeating {
+                                    "ENABLED"
+                                } else {
+                                    "DISABLED"
+                                }
+                            );
                         }
                         KeyCode::Char(c) if c == state.config.volume_up_bind => {
                             if let Ok(vol) = state.mpv.get_property::<f64>("volume") {
@@ -1082,7 +1375,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 let _ = state.mpv.set_property("volume", new_vol);
                                 state.saved_state.volume = new_vol;
                                 save_state(&state.saved_state);
-                                state.status_msg = format!("SYS_STATUS: VOLUME INCREASED ({}%)", new_vol as i32);
+                                state.status_msg =
+                                    format!("SYS_STATUS: VOLUME INCREASED ({}%)", new_vol as i32);
                             }
                         }
                         KeyCode::Char(c) if c == state.config.volume_down_bind => {
@@ -1091,7 +1385,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 let _ = state.mpv.set_property("volume", new_vol);
                                 state.saved_state.volume = new_vol;
                                 save_state(&state.saved_state);
-                                state.status_msg = format!("SYS_STATUS: VOLUME DECREASED ({}%)", new_vol as i32);
+                                state.status_msg =
+                                    format!("SYS_STATUS: VOLUME DECREASED ({}%)", new_vol as i32);
                             }
                         }
                         KeyCode::Char(c) if c == state.config.play_pause_bind => {
@@ -1126,23 +1421,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn perform_search(client: Arc<MusicClient>, query: &str, limit: usize) -> Result<Vec<SongResult>, Box<dyn Error + Send + Sync>> {
+async fn perform_search(
+    client: Arc<MusicClient>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SongResult>, Box<dyn Error + Send + Sync>> {
     let songs = client.find_songs(query).await.map_err(|e| e.to_string())?;
-    
+
     let mut parsed_results = Vec::new();
-    
+
     for song in songs.into_iter().take(limit) {
-        let artwork_url = song.thumbnails.into_iter().max_by_key(|t| t.width).map(|t| {
-            let mut url = t.url;
-            if url.contains("ggpht.com") || url.contains("googleusercontent.com") {
-                if let Some(idx) = url.find('=') {
-                    url.truncate(idx);
+        let artwork_url = song
+            .thumbnails
+            .into_iter()
+            .max_by_key(|t| t.width)
+            .map(|t| {
+                let mut url = t.url;
+                if url.contains("ggpht.com") || url.contains("googleusercontent.com") {
+                    if let Some(idx) = url.find('=') {
+                        url.truncate(idx);
+                    }
+                    url.push_str("=w400-h400-l90-rj");
                 }
-                url.push_str("=w400-h400-l90-rj");
-            }
-            url
-        });
-        
+                url
+            });
+
         parsed_results.push(SongResult {
             title: song.name,
             artist: song.artist.name,
@@ -1150,7 +1453,7 @@ async fn perform_search(client: Arc<MusicClient>, query: &str, limit: usize) -> 
             artwork_url,
         });
     }
-    
+
     Ok(parsed_results)
 }
 
@@ -1168,27 +1471,27 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
 
     let inner_layout = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(60),
-            Constraint::Percentage(40),
-        ])
+        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
         .split(main_layout[1]);
 
     let header = Paragraph::new("  Mewsic")
         .alignment(Alignment::Center)
-        .style(Style::default().fg(state.theme.accent).add_modifier(Modifier::BOLD))
-        .block(Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Double)
-            .border_style(Style::default().fg(state.theme.primary)));
+        .style(
+            Style::default()
+                .fg(state.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Double)
+                .border_style(Style::default().fg(state.theme.primary)),
+        );
     f.render_widget(header, main_layout[0]);
 
     let left_layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(0),
-        ])
+        .constraints([Constraint::Length(3), Constraint::Min(0)])
         .split(inner_layout[0]);
 
     let search_display = if state.input_mode {
@@ -1200,32 +1503,38 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
     };
 
     let search_border_style = if state.input_mode {
-        Style::default().fg(state.theme.accent).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(state.theme.accent)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(state.theme.primary)
     };
 
     let search_box = Paragraph::new(search_display)
         .style(Style::default().fg(state.theme.foreground))
-        .block(Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .title(" Search / Command ")
-            .title_alignment(Alignment::Center)
-            .border_style(search_border_style));
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .title(" Search / Command ")
+                .title_alignment(Alignment::Center)
+                .border_style(search_border_style),
+        );
     f.render_widget(search_box, left_layout[0]);
 
     let results_border_style = if !state.input_mode {
-        Style::default().fg(state.theme.accent).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(state.theme.accent)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(state.theme.primary)
     };
 
-    let left_pane_width = (size.width * 60 / 100).saturating_sub(6) as usize; 
+    let left_pane_width = (size.width * 60 / 100).saturating_sub(6) as usize;
 
     if state.needs_list_rebuild || state.cached_list_width != left_pane_width {
         let mut items = Vec::with_capacity(state.active_results().len());
-        
+
         for track in state.active_results() {
             let mut s = format!(" {} // {}", track.title, track.artist);
             if !track.id.is_empty() && state.liked_ids.contains(&track.id) {
@@ -1240,7 +1549,7 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
                     if !current_line.is_empty() {
                         lines.push(current_line.clone());
                         current_line.clear();
-                        current_line.push_str("    "); 
+                        current_line.push_str("    ");
                     }
                 }
                 if !current_line.is_empty() && current_line != "    " {
@@ -1253,26 +1562,34 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
             }
             items.push(lines.join("\n"));
         }
-        
+
         state.cached_list_width = left_pane_width;
         state.cached_list_text = items;
         state.needs_list_rebuild = false;
     }
 
     let cached_items_ref = &state.cached_list_text;
-    let list_items = cached_items_ref.iter().map(|s| {
-        ListItem::new(s.as_str())
-    });
+    let list_items = cached_items_ref.iter().map(|s| ListItem::new(s.as_str()));
 
     let results_list = List::new(list_items)
-        .block(Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .title(match state.active_list { ActiveList::Search => " Results ", ActiveList::Liked => " Liked " })
-            .title_alignment(Alignment::Center)
-            .border_style(results_border_style))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .title(match state.active_list {
+                    ActiveList::Search => " Results ",
+                    ActiveList::Liked => " Liked ",
+                })
+                .title_alignment(Alignment::Center)
+                .border_style(results_border_style),
+        )
         .style(Style::default().fg(state.theme.foreground))
-        .highlight_style(Style::default().fg(state.theme.background).bg(state.theme.primary).add_modifier(Modifier::BOLD))
+        .highlight_style(
+            Style::default()
+                .fg(state.theme.background)
+                .bg(state.theme.primary)
+                .add_modifier(Modifier::BOLD),
+        )
         .highlight_symbol(">> ");
 
     f.render_stateful_widget(results_list, left_layout[1], &mut state.list_state);
@@ -1283,16 +1600,32 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
             if let Some(track) = track_opt {
                 (state.preview_art.as_mut(), Some(track), true)
             } else {
-                (state.playing_art.as_mut(), state.saved_state.last_track.clone(), false)
+                (
+                    state.playing_art.as_mut(),
+                    state.saved_state.last_track.clone(),
+                    false,
+                )
             }
         } else {
-            (state.playing_art.as_mut(), state.saved_state.last_track.clone(), false)
+            (
+                state.playing_art.as_mut(),
+                state.saved_state.last_track.clone(),
+                false,
+            )
         }
     } else {
-        (state.playing_art.as_mut(), state.saved_state.last_track.clone(), false)
+        (
+            state.playing_art.as_mut(),
+            state.saved_state.last_track.clone(),
+            false,
+        )
     };
 
-    let right_pane_title = if is_preview { " Preview " } else { " Now Playing " };
+    let right_pane_title = if is_preview {
+        " Preview "
+    } else {
+        " Now Playing "
+    };
     let right_pane_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1340,81 +1673,121 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
 
     let right_text_width = (right_layout[3].width.saturating_sub(4) as usize).max(10);
 
-    let wrap_title = |prefix: &str, text: &str, p_style: Style, t_style: Style| -> Vec<Line<'static>> {
-        let mut lines = Vec::new();
-        let mut current_line = String::new();
-        let mut is_first_line = true;
-        
-        current_line.push_str(prefix);
-        
-        for word in text.split_whitespace() {
-            if current_line.chars().count() + word.chars().count() + 1 > right_text_width {
-                if current_line.chars().count() > prefix.chars().count() || !is_first_line {
-                    if is_first_line {
-                        let text_part = &current_line[prefix.len()..];
-                        lines.push(Line::from(vec![
-                            Span::styled(prefix.to_string(), p_style),
-                            Span::styled(text_part.to_string(), t_style),
-                        ]));
-                        is_first_line = false;
-                    } else {
-                        lines.push(Line::from(Span::styled(current_line.clone(), t_style)));
+    let wrap_title =
+        |prefix: &str, text: &str, p_style: Style, t_style: Style| -> Vec<Line<'static>> {
+            let mut lines = Vec::new();
+            let mut current_line = String::new();
+            let mut is_first_line = true;
+
+            current_line.push_str(prefix);
+
+            for word in text.split_whitespace() {
+                if current_line.chars().count() + word.chars().count() + 1 > right_text_width {
+                    if current_line.chars().count() > prefix.chars().count() || !is_first_line {
+                        if is_first_line {
+                            let text_part = &current_line[prefix.len()..];
+                            lines.push(Line::from(vec![
+                                Span::styled(prefix.to_string(), p_style),
+                                Span::styled(text_part.to_string(), t_style),
+                            ]));
+                            is_first_line = false;
+                        } else {
+                            lines.push(Line::from(Span::styled(current_line.clone(), t_style)));
+                        }
+                        current_line.clear();
                     }
-                    current_line.clear();
+                }
+                if !current_line.is_empty() && current_line != prefix {
+                    current_line.push(' ');
+                }
+                current_line.push_str(word);
+            }
+
+            if !current_line.is_empty() {
+                if is_first_line {
+                    let text_part = &current_line[prefix.len()..];
+                    lines.push(Line::from(vec![
+                        Span::styled(prefix.to_string(), p_style),
+                        Span::styled(text_part.to_string(), t_style),
+                    ]));
+                } else {
+                    lines.push(Line::from(Span::styled(current_line, t_style)));
                 }
             }
-            if !current_line.is_empty() && current_line != prefix {
-                current_line.push(' ');
-            }
-            current_line.push_str(word);
-        }
-        
-        if !current_line.is_empty() {
-            if is_first_line {
-                let text_part = &current_line[prefix.len()..];
-                lines.push(Line::from(vec![
-                    Span::styled(prefix.to_string(), p_style),
-                    Span::styled(text_part.to_string(), t_style),
-                ]));
-            } else {
-                lines.push(Line::from(Span::styled(current_line, t_style)));
-            }
-        }
-        lines
-    };
+            lines
+        };
 
     let track_info = match display_track {
         Some(ref track) => {
             let mut label = if is_preview { "PREVIEW" } else { "NOW PLAYING" };
-            
+
             if !track.id.is_empty() && state.liked_ids.contains(&track.id) {
-                label = if is_preview { "  PREVIEW" } else { "  NOW PLAYING" };
+                label = if is_preview {
+                    "  PREVIEW"
+                } else {
+                    "  NOW PLAYING"
+                };
             }
-            
-            let mut lines = vec![
-                Line::from(Span::styled(format!("[{}]", label), Style::default().fg(state.theme.accent).add_modifier(Modifier::BOLD))),
-            ];
-            
-            lines.extend(wrap_title("TITLE: ", &track.title, Style::default().fg(state.theme.primary), Style::default().fg(state.theme.foreground).add_modifier(Modifier::BOLD)));
-            lines.extend(wrap_title("ARTIST: ", &track.artist, Style::default().fg(state.theme.primary), Style::default().fg(state.theme.foreground)));
-            
+
+            let mut lines = vec![Line::from(Span::styled(
+                format!("[{}]", label),
+                Style::default()
+                    .fg(state.theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))];
+
+            lines.extend(wrap_title(
+                "TITLE: ",
+                &track.title,
+                Style::default().fg(state.theme.primary),
+                Style::default()
+                    .fg(state.theme.foreground)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            lines.extend(wrap_title(
+                "ARTIST: ",
+                &track.artist,
+                Style::default().fg(state.theme.primary),
+                Style::default().fg(state.theme.foreground),
+            ));
+
             if !is_preview {
                 lines.push(Line::from(""));
                 if state.repeating {
-                    lines.push(Line::from(Span::styled("[ REPEATING CURRENT TRACK ]", Style::default().fg(state.theme.primary))));
+                    lines.push(Line::from(Span::styled(
+                        "[ REPEATING CURRENT TRACK ]",
+                        Style::default().fg(state.theme.primary),
+                    )));
                 } else if let Some(up) = &state.upcoming_track {
-                    lines.push(Line::from(Span::styled("[ UP NEXT ]", Style::default().fg(state.theme.primary))));
-                    lines.extend(wrap_title("", &up.title, Style::default(), Style::default().fg(state.theme.primary)));
+                    lines.push(Line::from(Span::styled(
+                        "[ UP NEXT ]",
+                        Style::default().fg(state.theme.primary),
+                    )));
+                    lines.extend(wrap_title(
+                        "",
+                        &up.title,
+                        Style::default(),
+                        Style::default().fg(state.theme.primary),
+                    ));
                 } else {
-                    lines.push(Line::from(Span::styled("[ CALCULATING NEXT TRACK... ]", Style::default().fg(state.theme.primary))));
+                    lines.push(Line::from(Span::styled(
+                        "[ CALCULATING NEXT TRACK... ]",
+                        Style::default().fg(state.theme.primary),
+                    )));
                 }
             }
-            
+
             lines
         }
         None => vec![
-            Line::from(Span::styled("SYSTEM IDLE", Style::default().fg(state.theme.primary))),
-            Line::from(Span::styled("Awaiting track selection.", Style::default().fg(state.theme.primary))),
+            Line::from(Span::styled(
+                "SYSTEM IDLE",
+                Style::default().fg(state.theme.primary),
+            )),
+            Line::from(Span::styled(
+                "Awaiting track selection.",
+                Style::default().fg(state.theme.primary),
+            )),
         ],
     };
 
@@ -1422,35 +1795,57 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
     f.render_widget(info_widget, right_layout[3]);
 
     let volume_label = format!("VOL: {}%", state.saved_state.volume as i32);
-    let volume_widget = Paragraph::new(Span::styled(volume_label, Style::default().fg(state.theme.primary).add_modifier(Modifier::BOLD)))
-        .alignment(Alignment::Center);
+    let volume_widget = Paragraph::new(Span::styled(
+        volume_label,
+        Style::default()
+            .fg(state.theme.primary)
+            .add_modifier(Modifier::BOLD),
+    ))
+    .alignment(Alignment::Center);
     f.render_widget(volume_widget, right_layout[4]);
 
-    let pos = if is_preview { 0.0 } else { state.playback_position };
-    let dur = if is_preview { 0.0 } else { state.playback_duration };
-    
-    let ratio = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
-    
+    let pos = if is_preview {
+        0.0
+    } else {
+        state.playback_position
+    };
+    let dur = if is_preview {
+        0.0
+    } else {
+        state.playback_duration
+    };
+
+    let ratio = if dur > 0.0 {
+        (pos / dur).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
     let pos_m = (pos / 60.0).floor() as u64;
     let pos_s = (pos % 60.0).floor() as u64;
     let dur_m = (dur / 60.0).floor() as u64;
     let dur_s = (dur % 60.0).floor() as u64;
-    
+
     let label = format!("{:02}:{:02} / {:02}:{:02}", pos_m, pos_s, dur_m, dur_s);
-    
+
     let gauge = Gauge::default()
         .block(Block::default())
         .gauge_style(Style::default().fg(state.theme.primary).bg(Color::Reset))
         .ratio(ratio)
-        .label(Span::styled(label, Style::default().fg(state.theme.foreground)));
-    
+        .label(Span::styled(
+            label,
+            Style::default().fg(state.theme.foreground),
+        ));
+
     f.render_widget(gauge, right_layout[5]);
 
     let status_bar = Paragraph::new(state.status_msg.as_str())
         .style(Style::default().fg(state.theme.accent))
-        .block(Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(state.theme.primary)));
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(state.theme.primary)),
+        );
     f.render_widget(status_bar, main_layout[2]);
 }
