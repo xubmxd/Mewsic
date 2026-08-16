@@ -635,6 +635,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mpv = Mpv::new()?;
     mpv.set_property("ytdl", true)?;
     mpv.set_property("ytdl-format", "bestaudio/best")?;
+    mpv.set_property("ytdl-raw-options", "extractor-args=youtube:player_client=android")?;
     mpv.set_property("video", false)?;
     mpv.set_property("vo", "null")?;
     mpv.set_property("hwdec", "no")?;
