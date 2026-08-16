@@ -635,7 +635,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mpv = Mpv::new()?;
     mpv.set_property("ytdl", true)?;
     mpv.set_property("ytdl-format", "bestaudio/best")?;
-    mpv.set_property("ytdl-raw-options", "extractor-args=youtube:player_client=android")?;
+    mpv.set_property(
+        "ytdl-raw-options",
+        "extractor-args=youtube:player_client=android",
+    )?;
     mpv.set_property("video", false)?;
     mpv.set_property("vo", "null")?;
     mpv.set_property("hwdec", "no")?;
@@ -676,7 +679,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         })
         .unwrap();
 
-    let mut mpris_metadata_id = String::new();
+    let mut mpris_is_paused: Option<bool> = None;
 
     let mut initial_theme = AppTheme::default();
     let mut initial_mtime = None;
@@ -894,6 +897,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 state.status_msg =
                                     format!("[PLAYBACK] File loaded successfully: id={}", id);
                             }
+                            if let Some(track) = state.saved_state.last_track.as_ref() {
+                                let _ = media_controls.set_metadata(MediaMetadata {
+                                    title: Some(&track.title),
+                                    artist: Some(&track.artist),
+                                    cover_url: track.artwork_url.as_deref(),
+                                    ..Default::default()
+                                });
+                            }
                         }
                     }
                     _ => {}
@@ -1059,26 +1070,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         state.playback_position = state.mpv.get_property::<f64>("time-pos").unwrap_or(0.0);
         state.playback_duration = state.mpv.get_property::<f64>("duration").unwrap_or(0.0);
 
-        // SYNC STATE TO MPRIS WIDGETS
-        if let Some(track) = state.saved_state.last_track.as_ref() {
-            if track.id != mpris_metadata_id {
-                let _ = media_controls.set_metadata(MediaMetadata {
-                    title: Some(&track.title),
-                    artist: Some(&track.artist),
-                    cover_url: track.artwork_url.as_deref(),
-                    ..Default::default()
-                });
-                mpris_metadata_id = track.id.clone();
-            }
-        }
-
         if let Ok(paused) = state.mpv.get_property::<bool>("pause") {
-            let playback_status = if paused {
-                MediaPlayback::Paused { progress: None }
-            } else {
-                MediaPlayback::Playing { progress: None }
-            };
-            let _ = media_controls.set_playback(playback_status);
+            if mpris_is_paused != Some(paused) {
+                let playback_status = if paused {
+                    MediaPlayback::Paused { progress: None }
+                } else {
+                    MediaPlayback::Playing { progress: None }
+                };
+                let _ = media_controls.set_playback(playback_status);
+                mpris_is_paused = Some(paused);
+            }
         }
 
         terminal.draw(|f| ui(f, &mut state))?;
