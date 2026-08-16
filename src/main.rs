@@ -658,20 +658,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let mut media_controls = MediaControls::new(mpris_config)
         .expect("Failed to initialize system media controls (MPRIS)");
-    
+
     let tx_mpris = tx.clone();
-    media_controls.attach(move |event: MediaControlEvent| match event {
-        MediaControlEvent::Play | MediaControlEvent::Pause | MediaControlEvent::Toggle => {
-            let _ = tx_mpris.try_send(AppEvent::MprisPlayPause);
-        }
-        MediaControlEvent::Next => {
-            let _ = tx_mpris.try_send(AppEvent::MprisNext);
-        }
-        MediaControlEvent::Previous => {
-            let _ = tx_mpris.try_send(AppEvent::MprisPrevious);
-        }
-        _ => {}
-    }).unwrap();
+    media_controls
+        .attach(move |event: MediaControlEvent| match event {
+            MediaControlEvent::Play | MediaControlEvent::Pause | MediaControlEvent::Toggle => {
+                let _ = tx_mpris.try_send(AppEvent::MprisPlayPause);
+            }
+            MediaControlEvent::Next => {
+                let _ = tx_mpris.try_send(AppEvent::MprisNext);
+            }
+            MediaControlEvent::Previous => {
+                let _ = tx_mpris.try_send(AppEvent::MprisPrevious);
+            }
+            _ => {}
+        })
+        .unwrap();
 
     let mut mpris_metadata_id = String::new();
 
@@ -837,9 +839,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     String::from("[PLAYBACK] Ignoring replacement EOF event");
                             }
                         }
-                        1 | 2 => { 
-                            // Reason 1 (Replaced) and Reason 2 (Stopped/Aborted) happen when 
-                            // MPV replaces an old track. We MUST ignore them so they don't 
+                        1 | 2 => {
+                            // Reason 1 (Replaced) and Reason 2 (Stopped/Aborted) happen when
+                            // MPV replaces an old track. We MUST ignore them so they don't
                             // trigger false retries!
                         }
                         reason_code => {
@@ -1246,6 +1248,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 } else {
                     match key.code {
                         KeyCode::Char('q') | KeyCode::Esc => {
+                            let _ = state.mpv.command("stop", &[]);
+
                             if let Some(t) = state.search_task.take() {
                                 t.abort();
                             }
@@ -1262,6 +1266,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             state.preview_art = None;
                             break;
                         }
+
                         KeyCode::Char('i') | KeyCode::Char(':') => {
                             state.input_mode = true;
                             if let KeyCode::Char(':') = key.code {
@@ -1493,11 +1498,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
 
-    Ok(())
+    std::process::exit(0);
 }
 
 async fn perform_search(
