@@ -19,7 +19,6 @@ use ratatui::{
 use ratatui_image::{picker::Picker, protocol::StatefulProtocol, Resize, StatefulImage};
 use rs_ytmusic_api::MusicClient;
 use serde::{Deserialize, Serialize};
-use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, PlatformConfig};
 use std::{
     collections::{HashSet, VecDeque},
     error::Error,
@@ -55,9 +54,6 @@ enum AppEvent {
     CommandCompleted(String, Vec<SongResult>),
     ShowLikedSongs,
     CommandError(String),
-    MprisPlayPause,
-    MprisNext,
-    MprisPrevious,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
@@ -635,10 +631,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mpv = Mpv::new()?;
     mpv.set_property("ytdl", true)?;
     mpv.set_property("ytdl-format", "bestaudio/best")?;
-    mpv.set_property(
-        "ytdl-raw-options",
-        "extractor-args=youtube:player_client=android",
-    )?;
     mpv.set_property("video", false)?;
     mpv.set_property("vo", "null")?;
     mpv.set_property("hwdec", "no")?;
@@ -653,33 +645,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let (tx, mut rx) = mpsc::channel::<AppEvent>(8);
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)));
-
-    let mpris_config = PlatformConfig {
-        dbus_name: "mewsic",
-        display_name: "Mewsic",
-        hwnd: None,
-    };
-
-    let mut media_controls = MediaControls::new(mpris_config)
-        .expect("Failed to initialize system media controls (MPRIS)");
-
-    let tx_mpris = tx.clone();
-    media_controls
-        .attach(move |event: MediaControlEvent| match event {
-            MediaControlEvent::Play | MediaControlEvent::Pause | MediaControlEvent::Toggle => {
-                let _ = tx_mpris.try_send(AppEvent::MprisPlayPause);
-            }
-            MediaControlEvent::Next => {
-                let _ = tx_mpris.try_send(AppEvent::MprisNext);
-            }
-            MediaControlEvent::Previous => {
-                let _ = tx_mpris.try_send(AppEvent::MprisPrevious);
-            }
-            _ => {}
-        })
-        .unwrap();
-
-    let mut mpris_is_paused: Option<bool> = None;
 
     let mut initial_theme = AppTheme::default();
     let mut initial_mtime = None;
@@ -843,9 +808,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     String::from("[PLAYBACK] Ignoring replacement EOF event");
                             }
                         }
-                        1 | 2 => {
-                            // Reason 1 (Replaced) and Reason 2 (Stopped/Aborted) happen when
-                            // MPV replaces an old track. We MUST ignore them so they don't
+                        1 | 2 => { 
+                            // Reason 1 (Replaced) and Reason 2 (Stopped/Aborted) happen when 
+                            // MPV replaces an old track. We MUST ignore them so they don't 
                             // trigger false retries!
                         }
                         reason_code => {
@@ -896,14 +861,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             if let Some(ref id) = state.current_track_id {
                                 state.status_msg =
                                     format!("[PLAYBACK] File loaded successfully: id={}", id);
-                            }
-                            if let Some(track) = state.saved_state.last_track.as_ref() {
-                                let _ = media_controls.set_metadata(MediaMetadata {
-                                    title: Some(&track.title),
-                                    artist: Some(&track.artist),
-                                    cover_url: track.artwork_url.as_deref(),
-                                    ..Default::default()
-                                });
                             }
                         }
                     }
@@ -1020,33 +977,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         );
                     }
                 }
-                AppEvent::MprisPlayPause => {
-                    if let Ok(paused) = state.mpv.get_property::<bool>("pause") {
-                        let _ = state.mpv.set_property("pause", !paused);
-                        state.status_msg = if !paused {
-                            String::from("SYS_STATUS: PLAYBACK PAUSED [MPRIS]")
-                        } else {
-                            String::from("SYS_STATUS: PLAYBACK RESUMED [MPRIS]")
-                        };
-                    }
-                }
-                AppEvent::MprisNext => {
-                    if let Some(next) = state.upcoming_track.clone() {
-                        execute_play(&mut state, next, tx.clone(), false, false);
-                    } else {
-                        state.status_msg = String::from(
-                            "SYS_STATUS: STILL CALCULATING NEXT TRACK... PLEASE WAIT. [MPRIS]",
-                        );
-                    }
-                }
-                AppEvent::MprisPrevious => {
-                    if let Some(prev) = state.previous_tracks.pop() {
-                        execute_play(&mut state, prev, tx.clone(), true, false);
-                    } else {
-                        state.status_msg =
-                            String::from("SYS_STATUS: NO PREVIOUS TRACK AVAILABLE [MPRIS]");
-                    }
-                }
             }
         }
 
@@ -1069,18 +999,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
         state.playback_position = state.mpv.get_property::<f64>("time-pos").unwrap_or(0.0);
         state.playback_duration = state.mpv.get_property::<f64>("duration").unwrap_or(0.0);
-
-        if let Ok(paused) = state.mpv.get_property::<bool>("pause") {
-            if mpris_is_paused != Some(paused) {
-                let playback_status = if paused {
-                    MediaPlayback::Paused { progress: None }
-                } else {
-                    MediaPlayback::Playing { progress: None }
-                };
-                let _ = media_controls.set_playback(playback_status);
-                mpris_is_paused = Some(paused);
-            }
-        }
 
         terminal.draw(|f| ui(f, &mut state))?;
 
@@ -1250,8 +1168,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 } else {
                     match key.code {
                         KeyCode::Char('q') | KeyCode::Esc => {
-                            let _ = state.mpv.command("stop", &[]);
-
                             if let Some(t) = state.search_task.take() {
                                 t.abort();
                             }
@@ -1268,7 +1184,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             state.preview_art = None;
                             break;
                         }
-
                         KeyCode::Char('i') | KeyCode::Char(':') => {
                             state.input_mode = true;
                             if let KeyCode::Char(':') = key.code {
@@ -1500,11 +1415,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    let _ = terminal.show_cursor();
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
 
-    std::process::exit(0);
+    Ok(())
 }
 
 async fn perform_search(
