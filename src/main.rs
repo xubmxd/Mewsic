@@ -20,16 +20,22 @@ use ratatui_image::{picker::Picker, protocol::StatefulProtocol, Resize, Stateful
 use rs_ytmusic_api::MusicClient;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     fs, io,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     sync::Arc,
+    sync::Mutex as StdMutex,
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use zbus::{
+    interface,
+    zvariant::{ObjectPath, OwnedValue, Value},
+    Connection,
+};
 
 /// Explicitly requests the allocator to return currently unused heap pages
 /// back to the Linux kernel. This is primarily used as a diagnostic mechanism
@@ -661,6 +667,468 @@ fn refresh_playback_position(state: &mut AppState) {
     state.playback_duration = state.mpv.get_property::<f64>("duration").unwrap_or(0.0);
 }
 
+// ============================================================================
+// MPRIS (org.mpris.MediaPlayer2) support.
+//
+// Design goals, in line with the rest of this codebase:
+//   - Zero extra threads/reactors: zbus is built with default-features = false
+//     and only the "tokio" feature, so it piggybacks on the existing tokio
+//     runtime instead of spinning up its own async-io executor thread.
+//   - No polling: the main loop only touches D-Bus when `is_dirty` is already
+//     true (i.e. something actually changed), and PropertiesChanged signals
+//     are only emitted for fields that differ from the last emitted snapshot.
+//   - The `Mpv`/`Picker`/etc. in `AppState` never cross into the D-Bus task;
+//     only small owned/Copy data (`MprisSnapshot`) is shared, behind a plain
+//     std::sync::Mutex that's only ever held for a few field assignments.
+//   - Commands coming in from D-Bus (Play/Pause/Next/...) are pushed onto an
+//     unbounded mpsc channel and drained from the main loop, exactly like the
+//     existing `AppEvent` channel, so all actual mpv/state mutation still
+//     happens on the single main-loop thread.
+// ============================================================================
+
+const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
+const MPRIS_BUS_NAME: &str = "org.mpris.MediaPlayer2.mewsic_rs";
+
+/// Commands issued by MPRIS clients (media keys, shell widgets, playerctl, etc.)
+/// that need to be applied to the real `AppState` on the main thread.
+enum MprisCommand {
+    Play,
+    Pause,
+    PlayPause,
+    Stop,
+    Next,
+    Previous,
+    Seek(i64),         // relative offset, microseconds
+    SetPosition(i64),  // absolute position, microseconds
+    SetVolume(f64),    // 0.0 - 1.0
+    SetRepeat(bool),
+    Quit,
+}
+
+/// The data an MPRIS client can observe. Cheap to clone, holds no handles to
+/// mpv/tasks/UI state - just enough to answer D-Bus property reads.
+#[derive(Clone)]
+struct MprisSnapshot {
+    status: &'static str, // "Playing" | "Paused" | "Stopped"
+    can_go_next: bool,
+    can_go_previous: bool,
+    title: String,
+    artist: String,
+    track_id: String,
+    art_url: Option<String>,
+    length_us: i64,
+    position_us: i64,
+    volume: f64,
+    loop_status: &'static str, // "None" | "Track"
+}
+
+impl Default for MprisSnapshot {
+    fn default() -> Self {
+        Self {
+            status: "Stopped",
+            can_go_next: false,
+            can_go_previous: false,
+            title: String::new(),
+            artist: String::new(),
+            track_id: String::new(),
+            art_url: None,
+            length_us: 0,
+            position_us: 0,
+            volume: 1.0,
+            loop_status: "None",
+        }
+    }
+}
+
+/// The subset of `MprisSnapshot` that's worth diffing to decide whether to
+/// emit `PropertiesChanged`. Position is deliberately excluded: per the MPRIS
+/// spec, Position is not expected to be signaled and clients query it
+/// directly, so signaling it every second would be pure wasted D-Bus traffic.
+#[derive(Clone, PartialEq)]
+struct MprisPublicFields {
+    status: &'static str,
+    can_go_next: bool,
+    can_go_previous: bool,
+    title: String,
+    artist: String,
+    track_id: String,
+    art_url: Option<String>,
+    length_us: i64,
+    volume_milli: i64,
+    loop_status: &'static str,
+}
+
+fn sanitize_object_path_segment(id: &str) -> String {
+    let s: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if s.is_empty() {
+        "t".to_string()
+    } else {
+        s
+    }
+}
+
+fn build_metadata(snap: &MprisSnapshot) -> HashMap<String, OwnedValue> {
+    let mut map = HashMap::new();
+
+    let track_path = if snap.track_id.is_empty() {
+        "/org/mpris/MediaPlayer2/TrackList/NoTrack".to_string()
+    } else {
+        format!(
+            "/com/mewsic/track/{}",
+            sanitize_object_path_segment(&snap.track_id)
+        )
+    };
+    if let Ok(op) = ObjectPath::try_from(track_path) {
+        if let Ok(v) = OwnedValue::try_from(Value::from(op)) {
+            map.insert("mpris:trackid".to_string(), v);
+        }
+    }
+
+    if let Ok(v) = OwnedValue::try_from(Value::from(snap.length_us)) {
+        map.insert("mpris:length".to_string(), v);
+    }
+
+    if let Some(art) = &snap.art_url {
+        if let Ok(v) = OwnedValue::try_from(Value::from(art.clone())) {
+            map.insert("mpris:artUrl".to_string(), v);
+        }
+    }
+
+    if let Ok(v) = OwnedValue::try_from(Value::from(snap.title.clone())) {
+        map.insert("xesam:title".to_string(), v);
+    }
+
+    if let Ok(v) = OwnedValue::try_from(Value::from(vec![snap.artist.clone()])) {
+        map.insert("xesam:artist".to_string(), v);
+    }
+
+    map
+}
+
+/// org.mpris.MediaPlayer2 (the "root" interface).
+struct MprisRoot {
+    cmd_tx: mpsc::UnboundedSender<MprisCommand>,
+}
+
+#[interface(name = "org.mpris.MediaPlayer2")]
+impl MprisRoot {
+    #[zbus(property)]
+    fn identity(&self) -> String {
+        "Mewsic".to_string()
+    }
+
+    #[zbus(property)]
+    fn desktop_entry(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn can_quit(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_raise(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn has_track_list(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn supported_uri_schemes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn supported_mime_types(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn quit(&self) {
+        let _ = self.cmd_tx.send(MprisCommand::Quit);
+    }
+
+    fn raise(&self) {
+        // No GUI to raise (TUI app, CanRaise = false), so this is a no-op.
+    }
+}
+
+/// org.mpris.MediaPlayer2.Player.
+struct MprisPlayer {
+    snapshot: Arc<StdMutex<MprisSnapshot>>,
+    cmd_tx: mpsc::UnboundedSender<MprisCommand>,
+}
+
+#[interface(name = "org.mpris.MediaPlayer2.Player")]
+impl MprisPlayer {
+    #[zbus(property)]
+    fn playback_status(&self) -> String {
+        self.snapshot.lock().unwrap().status.to_string()
+    }
+
+    #[zbus(property)]
+    fn loop_status(&self) -> String {
+        self.snapshot.lock().unwrap().loop_status.to_string()
+    }
+
+    #[zbus(property)]
+    fn set_loop_status(&self, value: String) {
+        let _ = self
+            .cmd_tx
+            .send(MprisCommand::SetRepeat(value == "Track"));
+    }
+
+    #[zbus(property)]
+    fn rate(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn set_rate(&self, _value: f64) {
+        // Playback rate control isn't wired into mpv here; treat as fixed 1.0.
+    }
+
+    #[zbus(property)]
+    fn minimum_rate(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn maximum_rate(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn volume(&self) -> f64 {
+        self.snapshot.lock().unwrap().volume
+    }
+
+    #[zbus(property)]
+    fn set_volume(&self, value: f64) {
+        let _ = self
+            .cmd_tx
+            .send(MprisCommand::SetVolume(value.clamp(0.0, 1.0)));
+    }
+
+    #[zbus(property)]
+    fn position(&self) -> i64 {
+        self.snapshot.lock().unwrap().position_us
+    }
+
+    #[zbus(property)]
+    fn metadata(&self) -> HashMap<String, OwnedValue> {
+        build_metadata(&self.snapshot.lock().unwrap())
+    }
+
+    #[zbus(property)]
+    fn can_go_next(&self) -> bool {
+        self.snapshot.lock().unwrap().can_go_next
+    }
+
+    #[zbus(property)]
+    fn can_go_previous(&self) -> bool {
+        self.snapshot.lock().unwrap().can_go_previous
+    }
+
+    #[zbus(property)]
+    fn can_play(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_pause(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_seek(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_control(&self) -> bool {
+        true
+    }
+
+    fn next(&self) {
+        let _ = self.cmd_tx.send(MprisCommand::Next);
+    }
+
+    fn previous(&self) {
+        let _ = self.cmd_tx.send(MprisCommand::Previous);
+    }
+
+    fn pause(&self) {
+        let _ = self.cmd_tx.send(MprisCommand::Pause);
+    }
+
+    fn play_pause(&self) {
+        let _ = self.cmd_tx.send(MprisCommand::PlayPause);
+    }
+
+    fn stop(&self) {
+        let _ = self.cmd_tx.send(MprisCommand::Stop);
+    }
+
+    fn play(&self) {
+        let _ = self.cmd_tx.send(MprisCommand::Play);
+    }
+
+    fn seek(&self, offset: i64) {
+        let _ = self.cmd_tx.send(MprisCommand::Seek(offset));
+    }
+
+    fn set_position(&self, _track_id: ObjectPath<'_>, position: i64) {
+        let _ = self.cmd_tx.send(MprisCommand::SetPosition(position));
+    }
+
+    fn open_uri(&self, _uri: String) {
+        // Not supported: this player only plays tracks resolved through
+        // YT Music search/recommendations, not arbitrary URIs.
+    }
+}
+
+/// Connects to the session bus, publishes both MPRIS interfaces, and requests
+/// the well-known MPRIS bus name. Returns `None` (never `Err`ing the whole
+/// app) if no session bus is reachable, so MPRIS support degrades gracefully
+/// on headless/minimal setups instead of preventing playback.
+async fn setup_mpris(
+    snapshot: Arc<StdMutex<MprisSnapshot>>,
+    cmd_tx: mpsc::UnboundedSender<MprisCommand>,
+) -> Option<Connection> {
+    let root = MprisRoot {
+        cmd_tx: cmd_tx.clone(),
+    };
+    let player = MprisPlayer { snapshot, cmd_tx };
+
+    let connection = Connection::session().await.ok()?;
+    connection.object_server().at(MPRIS_PATH, root).await.ok()?;
+    connection
+        .object_server()
+        .at(MPRIS_PATH, player)
+        .await
+        .ok()?;
+    connection.request_name(MPRIS_BUS_NAME).await.ok()?;
+
+    Some(connection)
+}
+
+/// Pushes the current player state into the shared snapshot (always cheap:
+/// a handful of field assignments behind a std Mutex) and, only when the
+/// externally-visible fields actually changed since the last call, emits the
+/// matching PropertiesChanged signals.
+async fn sync_mpris(
+    conn: &Connection,
+    snapshot: &Arc<StdMutex<MprisSnapshot>>,
+    last_fields: &mut Option<MprisPublicFields>,
+    state: &AppState,
+) {
+    let mpv_paused = state.mpv.get_property::<bool>("pause").unwrap_or(true);
+    let has_track = state.saved_state.last_track.is_some();
+    let status: &'static str = if !has_track {
+        "Stopped"
+    } else if mpv_paused {
+        "Paused"
+    } else {
+        "Playing"
+    };
+
+    let (title, artist, track_id, art_url) = match &state.saved_state.last_track {
+        Some(t) => (
+            t.title.clone(),
+            t.artist.clone(),
+            t.id.clone(),
+            t.artwork_url.clone(),
+        ),
+        None => (String::new(), String::new(), String::new(), None),
+    };
+
+    let length_us = (state.playback_duration.max(0.0) * 1_000_000.0) as i64;
+    let position_us = (state.playback_position.max(0.0) * 1_000_000.0) as i64;
+    let volume_frac = (state.saved_state.volume / 100.0).clamp(0.0, 1.0);
+    let loop_status: &'static str = if state.repeating { "Track" } else { "None" };
+
+    let fields = MprisPublicFields {
+        status,
+        can_go_next: state.upcoming_track.is_some(),
+        can_go_previous: !state.previous_tracks.is_empty(),
+        title,
+        artist,
+        track_id,
+        art_url,
+        length_us,
+        volume_milli: (volume_frac * 1000.0).round() as i64,
+        loop_status,
+    };
+
+    {
+        let mut snap = snapshot.lock().unwrap();
+        snap.status = fields.status;
+        snap.can_go_next = fields.can_go_next;
+        snap.can_go_previous = fields.can_go_previous;
+        snap.title = fields.title.clone();
+        snap.artist = fields.artist.clone();
+        snap.track_id = fields.track_id.clone();
+        snap.art_url = fields.art_url.clone();
+        snap.length_us = fields.length_us;
+        snap.position_us = position_us;
+        snap.volume = volume_frac;
+        snap.loop_status = fields.loop_status;
+    }
+
+    let (status_ch, metadata_ch, volume_ch, next_ch, prev_ch, loop_ch) = match last_fields {
+        Some(prev) if *prev == fields => return,
+        Some(prev) => (
+            prev.status != fields.status,
+            prev.title != fields.title
+                || prev.artist != fields.artist
+                || prev.track_id != fields.track_id
+                || prev.art_url != fields.art_url
+                || prev.length_us != fields.length_us,
+            prev.volume_milli != fields.volume_milli,
+            prev.can_go_next != fields.can_go_next,
+            prev.can_go_previous != fields.can_go_previous,
+            prev.loop_status != fields.loop_status,
+        ),
+        None => (true, true, true, true, true, true),
+    };
+
+    *last_fields = Some(fields);
+
+    if let Ok(iface_ref) = conn
+        .object_server()
+        .interface::<_, MprisPlayer>(MPRIS_PATH)
+        .await
+    {
+        let iface = iface_ref.get().await;
+        let ctxt = iface_ref.signal_context();
+        if status_ch {
+            let _ = iface.playback_status_changed(&ctxt).await;
+        }
+        if metadata_ch {
+            let _ = iface.metadata_changed(&ctxt).await;
+        }
+        if volume_ch {
+            let _ = iface.volume_changed(&ctxt).await;
+        }
+        if next_ch {
+            let _ = iface.can_go_next_changed(&ctxt).await;
+        }
+        if prev_ch {
+            let _ = iface.can_go_previous_changed(&ctxt).await;
+        }
+        if loop_ch {
+            let _ = iface.loop_status_changed(&ctxt).await;
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     enable_raw_mode()?;
@@ -761,6 +1229,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         retry_count: 0,
         load_start_time: None,
     };
+
+    let mpris_snapshot = Arc::new(StdMutex::new(MprisSnapshot::default()));
+    let (mpris_cmd_tx, mut mpris_cmd_rx) = mpsc::unbounded_channel::<MprisCommand>();
+    let mpris_conn = setup_mpris(mpris_snapshot.clone(), mpris_cmd_tx).await;
+    let mut last_mpris_fields: Option<MprisPublicFields> = None;
+    let mut should_quit = false;
 
     let mut is_dirty = true;
     let mut last_progress_tick = Instant::now();
@@ -1066,6 +1540,92 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
         }
 
+        while let Ok(cmd) = mpris_cmd_rx.try_recv() {
+            match cmd {
+                MprisCommand::PlayPause => {
+                    if let Ok(paused) = state.mpv.get_property::<bool>("pause") {
+                        let _ = state.mpv.set_property("pause", !paused);
+                        refresh_playback_position(&mut state);
+                    }
+                }
+                MprisCommand::Play => {
+                    let _ = state.mpv.set_property("pause", false);
+                    refresh_playback_position(&mut state);
+                }
+                MprisCommand::Pause => {
+                    let _ = state.mpv.set_property("pause", true);
+                    refresh_playback_position(&mut state);
+                }
+                MprisCommand::Stop => {
+                    let _ = state.mpv.command("stop", &[]);
+                    state.playback_state = PlaybackState::Idle;
+                    state.playback_position = 0.0;
+                }
+                MprisCommand::Next => {
+                    if let Some(next) = state.upcoming_track.clone() {
+                        execute_play(&mut state, next, tx.clone(), false, false);
+                    } else {
+                        state.status_msg = String::from(
+                            "SYS_STATUS: STILL CALCULATING NEXT TRACK... PLEASE WAIT.",
+                        );
+                    }
+                }
+                MprisCommand::Previous => {
+                    if let Some(prev) = state.previous_tracks.pop() {
+                        execute_play(&mut state, prev, tx.clone(), true, false);
+                    } else {
+                        state.status_msg =
+                            String::from("SYS_STATUS: NO PREVIOUS TRACK AVAILABLE");
+                    }
+                }
+                MprisCommand::Seek(offset_us) => {
+                    let secs = offset_us as f64 / 1_000_000.0;
+                    let _ = state.mpv.command("seek", &[&secs.to_string(), "relative"]);
+                    refresh_playback_position(&mut state);
+                }
+                MprisCommand::SetPosition(pos_us) => {
+                    let secs = (pos_us as f64 / 1_000_000.0).max(0.0);
+                    let _ = state.mpv.command("seek", &[&secs.to_string(), "absolute"]);
+                    refresh_playback_position(&mut state);
+                }
+                MprisCommand::SetVolume(vol_frac) => {
+                    let new_vol = (vol_frac * 100.0).clamp(0.0, 100.0);
+                    let _ = state.mpv.set_property("volume", new_vol);
+                    state.saved_state.volume = new_vol;
+                    save_state(&state.saved_state);
+                }
+                MprisCommand::SetRepeat(on) => {
+                    state.repeating = on;
+                    state.status_msg = format!(
+                        "SYS_STATUS: TRACK REPEAT {} (via MPRIS)",
+                        if on { "ENABLED" } else { "DISABLED" }
+                    );
+                }
+                MprisCommand::Quit => {
+                    should_quit = true;
+                }
+            }
+            is_dirty = true;
+        }
+
+        if should_quit {
+            if let Some(t) = state.search_task.take() {
+                t.abort();
+            }
+            if let Some(t) = state.preview_task.take() {
+                t.abort();
+            }
+            if let Some(t) = state.playing_task.take() {
+                t.abort();
+            }
+            if let Some(t) = state.rec_task.take() {
+                t.abort();
+            }
+            state.playing_art = None;
+            state.preview_art = None;
+            break;
+        }
+
         if replay_current {
             if let Some(curr) = state.saved_state.last_track.clone() {
                 execute_play(&mut state, curr, tx.clone(), true, false);
@@ -1106,6 +1666,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
 
         if is_dirty {
+            if let Some(conn) = &mpris_conn {
+                sync_mpris(conn, &mpris_snapshot, &mut last_mpris_fields, &state).await;
+            }
             terminal.draw(|f| ui(f, &mut state))?;
             is_dirty = false;
         }
@@ -1120,7 +1683,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     is_dirty = true;
 
                     // Manual diagnostic memory trim triggered explicitly by Ctrl+M
-                    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('m') {
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('t') {
                         trim_memory();
                         state.status_msg = String::from("SYS_STATUS: HEAP TRIM REQUESTED");
                         continue;
