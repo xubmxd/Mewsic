@@ -34,7 +34,7 @@ use tokio::task::JoinHandle;
 use zbus::{
     interface,
     zvariant::{ObjectPath, OwnedValue, Value},
-    Connection,
+    Connection, SignalContext,
 };
 
 /// Explicitly requests the allocator to return currently unused heap pages
@@ -248,6 +248,11 @@ struct AppState {
     pending_auto_advance: bool,
     retry_count: u8,
     load_start_time: Option<Instant>,
+    // Set on any discontinuous position change (seek, track change, stop)
+    // so the next sync_mpris call emits MPRIS Seeked, telling clients that
+    // interpolate Position locally (lyrics widgets, playerctl, etc.) to
+    // resync immediately instead of drifting.
+    mpris_seek_pending: bool,
 }
 
 impl AppState {
@@ -572,6 +577,15 @@ fn execute_play(
         state.saved_state.last_track = Some(track.clone());
         save_state(&state.saved_state);
 
+        // New track = position 0 immediately. Without this the old track's
+        // stale playback_position sticks around (mpv hasn't reported the
+        // new file's time-pos yet) and gets published over MPRIS paired
+        // with the NEW title/artist for up to 1s — exactly the kind of
+        // mismatch that throws off a lyrics-sync widget.
+        state.playback_position = 0.0;
+        state.playback_duration = 0.0;
+        state.mpris_seek_pending = true;
+
         let mut dropped_memory = false;
         
         if let Some(task) = state.playing_task.take() {
@@ -718,6 +732,10 @@ struct MprisSnapshot {
     art_url: Option<String>,
     length_us: i64,
     position_us: i64,
+    // Wall-clock instant `position_us` was sampled at. Lets `position()`
+    // extrapolate real current position between ticks instead of returning
+    // a value up to 1s stale — no extra mpv polling needed for it.
+    sampled_at: Instant,
     volume: f64,
     loop_status: &'static str, // "None" | "Track"
 }
@@ -734,6 +752,7 @@ impl Default for MprisSnapshot {
             art_url: None,
             length_us: 0,
             position_us: 0,
+            sampled_at: Instant::now(),
             volume: 1.0,
             loop_status: "None",
         }
@@ -918,7 +937,13 @@ impl MprisPlayer {
 
     #[zbus(property)]
     fn position(&self) -> i64 {
-        self.snapshot.lock().unwrap().position_us
+        let snap = self.snapshot.lock().unwrap();
+        if snap.status == "Playing" {
+            let elapsed_us = snap.sampled_at.elapsed().as_micros() as i64;
+            snap.position_us.saturating_add(elapsed_us)
+        } else {
+            snap.position_us
+        }
     }
 
     #[zbus(property)]
@@ -992,6 +1017,12 @@ impl MprisPlayer {
         // Not supported: this player only plays tracks resolved through
         // YT Music search/recommendations, not arbitrary URIs.
     }
+
+    /// Per spec, emitted whenever position changes discontinuously (seek,
+    /// track change, stop) so clients that interpolate Position locally
+    /// resync instead of drifting until the next PropertiesChanged.
+    #[zbus(signal)]
+    async fn seeked(ctxt: &SignalContext<'_>, position: i64) -> zbus::Result<()>;
 }
 
 /// Connects to the session bus, publishes both MPRIS interfaces, and requests
@@ -1028,6 +1059,7 @@ async fn sync_mpris(
     snapshot: &Arc<StdMutex<MprisSnapshot>>,
     last_fields: &mut Option<MprisPublicFields>,
     state: &AppState,
+    seek_pending: bool,
 ) {
     let mpv_paused = state.mpv.get_property::<bool>("pause").unwrap_or(true);
     let has_track = state.saved_state.last_track.is_some();
@@ -1078,12 +1110,16 @@ async fn sync_mpris(
         snap.art_url = fields.art_url.clone();
         snap.length_us = fields.length_us;
         snap.position_us = position_us;
+        snap.sampled_at = Instant::now();
         snap.volume = volume_frac;
         snap.loop_status = fields.loop_status;
     }
 
     let (status_ch, metadata_ch, volume_ch, next_ch, prev_ch, loop_ch) = match last_fields {
-        Some(prev) if *prev == fields => return,
+        // Still bail out on the D-Bus round trip when nothing public changed
+        // and this isn't a discontinuity — but a pending seek always needs
+        // its own signal emitted below, so don't early-return in that case.
+        Some(prev) if *prev == fields && !seek_pending => return,
         Some(prev) => (
             prev.status != fields.status,
             prev.title != fields.title
@@ -1125,6 +1161,9 @@ async fn sync_mpris(
         }
         if loop_ch {
             let _ = iface.loop_status_changed(&ctxt).await;
+        }
+        if seek_pending {
+            let _ = MprisPlayer::seeked(&ctxt, position_us).await;
         }
     }
 }
@@ -1228,6 +1267,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         pending_auto_advance: false,
         retry_count: 0,
         load_start_time: None,
+        mpris_seek_pending: false,
     };
 
     let mpris_snapshot = Arc::new(StdMutex::new(MprisSnapshot::default()));
@@ -1239,6 +1279,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut is_dirty = true;
     let mut last_progress_tick = Instant::now();
 
+    // One-shot: trim heap once startup settles (config/theme/state parsing,
+    // MPRIS setup, and — if a track is restored — its recommendations fetch
+    // are all transient allocations we want back before steady-state RAM
+    // is measured). If there's no track to restore there's nothing further
+    // to wait on, so trim right away.
+    let mut startup_trim_pending = state.saved_state.last_track.is_some();
+
     if let Some(track) = state.saved_state.last_track.clone() {
         execute_play(&mut state, track, tx.clone(), false, true);
         state.status_msg = format!(
@@ -1246,6 +1293,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             state.saved_state.last_track.as_ref().unwrap().title,
             state.saved_state.last_track.as_ref().unwrap().artist
         );
+    } else {
+        trim_memory();
     }
 
     loop {
@@ -1526,6 +1575,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 String::from("SYS_ERR: AUTOPLAY FAILED (NO RECOMMENDATIONS)");
                             ui_changed = true;
                         }
+
+                        if startup_trim_pending {
+                            startup_trim_pending = false;
+                            trim_memory();
+                        }
                     } else {
                         state.status_msg = format!(
                             "[PLAYBACK] Ignored stale recommendations for id={}",
@@ -1560,6 +1614,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     let _ = state.mpv.command("stop", &[]);
                     state.playback_state = PlaybackState::Idle;
                     state.playback_position = 0.0;
+                    state.mpris_seek_pending = true;
                 }
                 MprisCommand::Next => {
                     if let Some(next) = state.upcoming_track.clone() {
@@ -1581,12 +1636,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 MprisCommand::Seek(offset_us) => {
                     let secs = offset_us as f64 / 1_000_000.0;
                     let _ = state.mpv.command("seek", &[&secs.to_string(), "relative"]);
-                    refresh_playback_position(&mut state);
+                    // mpv applies seeks asynchronously over its IPC socket -
+                    // querying time-pos right here often still returns the
+                    // PRE-seek value, since mpv hasn't processed the seek
+                    // yet. Publishing that as the Seeked position tells
+                    // clients we landed back where we started, then ~1s
+                    // later the normal tick picks up mpv's real post-seek
+                    // position and jumps forward - exactly the "skips
+                    // ahead after a few seconds" bug. We already know
+                    // what we told mpv to seek to, so use that instead of
+                    // racing mpv's own readback.
+                    let target = (state.playback_position + secs)
+                        .clamp(0.0, state.playback_duration.max(0.0));
+                    state.playback_position = target;
+                    state.mpris_seek_pending = true;
                 }
                 MprisCommand::SetPosition(pos_us) => {
                     let secs = (pos_us as f64 / 1_000_000.0).max(0.0);
                     let _ = state.mpv.command("seek", &[&secs.to_string(), "absolute"]);
-                    refresh_playback_position(&mut state);
+                    let target = secs.clamp(0.0, state.playback_duration.max(0.0));
+                    state.playback_position = target;
+                    state.mpris_seek_pending = true;
                 }
                 MprisCommand::SetVolume(vol_frac) => {
                     let new_vol = (vol_frac * 100.0).clamp(0.0, 100.0);
@@ -1666,8 +1736,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
 
         if is_dirty {
+            let seek_pending = state.mpris_seek_pending;
+            state.mpris_seek_pending = false;
             if let Some(conn) = &mpris_conn {
-                sync_mpris(conn, &mpris_snapshot, &mut last_mpris_fields, &state).await;
+                sync_mpris(conn, &mpris_snapshot, &mut last_mpris_fields, &state, seek_pending).await;
             }
             terminal.draw(|f| ui(f, &mut state))?;
             is_dirty = false;
@@ -2090,11 +2162,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 let _ = state.mpv.command("seek", &["10", "relative"]);
                                 state.status_msg = String::from("SYS_STATUS: SEEK FORWARD 10s");
                                 refresh_playback_position(&mut state);
+                                state.mpris_seek_pending = true;
                             }
                             KeyCode::Char(c) if c == state.config.seek_backward_bind => {
                                 let _ = state.mpv.command("seek", &["-10", "relative"]);
                                 state.status_msg = String::from("SYS_STATUS: SEEK BACKWARD 10s");
                                 refresh_playback_position(&mut state);
+                                state.mpris_seek_pending = true;
                             }
                             _ => {}
                         }
