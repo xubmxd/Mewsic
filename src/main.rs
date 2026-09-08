@@ -8,6 +8,7 @@ use crossterm::{
 use directories::ProjectDirs;
 use image::DynamicImage;
 use libmpv2::Mpv;
+use rand::Rng;
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Alignment, Constraint, Direction, Layout},
@@ -123,6 +124,8 @@ impl Default for AppConfig {
 struct SavedState {
     pub volume: f64,
     pub last_track: Option<SongResult>,
+    #[serde(default)]
+    pub play_history: Vec<String>,
 }
 
 impl Default for SavedState {
@@ -130,6 +133,7 @@ impl Default for SavedState {
         Self {
             volume: 100.0,
             last_track: None,
+            play_history: Vec::new(),
         }
     }
 }
@@ -240,6 +244,7 @@ struct AppState {
     play_history_queue: VecDeque<String>,
     previous_tracks: Vec<SongResult>,
     rec_task: Option<JoinHandle<()>>,
+    rec_seed_cursor: u32,
     theme: AppTheme,
     wal_mtime: Option<SystemTime>,
     last_theme_check: Instant,
@@ -525,6 +530,97 @@ fn fetch_preview_art(
     })
 }
 
+/// Fetches up to `cap` watch-queue items for one seed track and converts them
+/// straight to `SongResult`. Pure, allocates nothing beyond the returned Vec
+/// (freed as soon as the caller is done merging), same cost as the original
+/// single-seed fetch.
+async fn fetch_recs_for_seed(client: &MusicClient, seed_id: &str, cap: usize) -> Vec<SongResult> {
+    let mut out = Vec::new();
+    if let Ok(queue) = client.fetch_watch_queue(seed_id).await {
+        for item in queue {
+            if out.len() >= cap {
+                break;
+            }
+            let vid = item.video_id;
+            let artwork_url = item
+                .thumbnails
+                .into_iter()
+                .max_by_key(|t| t.width)
+                .map(|t| {
+                    let mut url = t.url;
+                    if url.contains("ggpht.com") || url.contains("googleusercontent.com") {
+                        if let Some(idx) = url.find('=') {
+                            url.truncate(idx);
+                        }
+                        url.push_str("=w400-h400-l90-rj");
+                    }
+                    url
+                });
+            out.push(SongResult {
+                title: item.title,
+                artist: item.artists.name,
+                id: vid,
+                artwork_url,
+            });
+        }
+    }
+    out
+}
+
+/// Blends two seed queues into one list, alternating roughly 2:1
+/// primary-to-secondary so the current track still drives most of the queue
+/// while the secondary seed (a liked song) injects some Spotify-mix-style
+/// variety. Dedupes against history and against itself; nothing here is
+/// buffered beyond the two input Vecs, which are consumed and dropped.
+fn interleave_dedupe(
+    primary: Vec<SongResult>,
+    secondary: Vec<SongResult>,
+    history: &HashSet<String>,
+    limit: usize,
+) -> Vec<SongResult> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(limit);
+    let mut recs = Vec::with_capacity(limit);
+    let mut p = primary.into_iter();
+    let mut s = secondary.into_iter();
+
+    let mut try_push = |recs: &mut Vec<SongResult>, seen: &mut HashSet<String>, item: SongResult| {
+        if !history.contains(&item.id) && seen.insert(item.id.clone()) {
+            recs.push(item);
+        }
+    };
+
+    loop {
+        if recs.len() >= limit {
+            break;
+        }
+        let mut advanced = false;
+        for _ in 0..2 {
+            if recs.len() >= limit {
+                break;
+            }
+            match p.next() {
+                Some(item) => {
+                    advanced = true;
+                    try_push(&mut recs, &mut seen, item);
+                }
+                None => break,
+            }
+        }
+        if recs.len() >= limit {
+            break;
+        }
+        if let Some(item) = s.next() {
+            advanced = true;
+            try_push(&mut recs, &mut seen, item);
+        }
+        if !advanced {
+            break;
+        }
+    }
+
+    recs
+}
+
 fn execute_play(
     state: &mut AppState,
     track: SongResult,
@@ -575,6 +671,8 @@ fn execute_play(
     } else {
         let _ = state.mpv.set_property("pause", start_paused);
         state.saved_state.last_track = Some(track.clone());
+        state.saved_state.play_history =
+            state.play_history_queue.iter().cloned().collect();
         save_state(&state.saved_state);
 
         // New track = position 0 immediately. Without this the old track's
@@ -630,47 +728,43 @@ fn execute_play(
             let tx_rec = tx.clone();
             let source_track_id = track.id.clone();
 
+            // Rotate through liked-song ids to pick a secondary seed. liked_ids
+            // is always resident (just id strings, kept in RAM even when the
+            // full liked_songs Vec is unloaded), so this costs nothing extra
+            // memory-wise. Blending it in nudges the queue away from being a
+            // pure single-track radio and toward something that also reflects
+            // your overall taste, the way Spotify's mixes do.
+            let secondary_seed = if !state.liked_ids.is_empty() {
+                state.rec_seed_cursor = state.rec_seed_cursor.wrapping_add(1);
+                let idx = state.rec_seed_cursor as usize % state.liked_ids.len();
+                state
+                    .liked_ids
+                    .iter()
+                    .nth(idx)
+                    .filter(|id| *id != &source_track_id)
+                    .cloned()
+            } else {
+                None
+            };
+
             state.rec_task = Some(tokio::spawn(async move {
-                if let Ok(queue) = client_clone.fetch_watch_queue(&source_track_id).await {
-                    let mut recs = Vec::new();
-                    for item in queue {
-                        if recs.len() >= limit {
-                            break;
-                        }
-                        let vid = item.video_id;
-                        if !history_clone.contains(&vid) {
-                            let artwork_url = item
-                                .thumbnails
-                                .into_iter()
-                                .max_by_key(|t| t.width)
-                                .map(|t| {
-                                    let mut url = t.url;
-                                    if url.contains("ggpht.com")
-                                        || url.contains("googleusercontent.com")
-                                    {
-                                        if let Some(idx) = url.find('=') {
-                                            url.truncate(idx);
-                                        }
-                                        url.push_str("=w400-h400-l90-rj");
-                                    }
-                                    url
-                                });
-                            recs.push(SongResult {
-                                title: item.title,
-                                artist: item.artists.name,
-                                id: vid,
-                                artwork_url,
-                            });
-                        }
+                let recs = match secondary_seed {
+                    Some(seed2) => {
+                        let (primary, secondary) = tokio::join!(
+                            fetch_recs_for_seed(&client_clone, &source_track_id, limit * 2),
+                            fetch_recs_for_seed(&client_clone, &seed2, limit)
+                        );
+                        interleave_dedupe(primary, secondary, &history_clone, limit)
                     }
-                    let _ = tx_rec
-                        .send(AppEvent::RecommendationsLoaded(source_track_id, recs))
-                        .await;
-                } else {
-                    let _ = tx_rec
-                        .send(AppEvent::RecommendationsLoaded(source_track_id, Vec::new()))
-                        .await;
-                }
+                    None => {
+                        let primary =
+                            fetch_recs_for_seed(&client_clone, &source_track_id, limit * 2).await;
+                        interleave_dedupe(primary, Vec::new(), &history_clone, limit)
+                    }
+                };
+                let _ = tx_rec
+                    .send(AppEvent::RecommendationsLoaded(source_track_id, recs))
+                    .await;
             }));
         }
     }
@@ -1182,6 +1276,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let temp_liked = load_liked_songs();
     let liked_ids: HashSet<String> = temp_liked.into_iter().map(|s| s.id).collect();
 
+    // Restore cross-session play history so recommendations don't repeat
+    // songs already heard in a previous run.
+    let initial_play_history_queue: VecDeque<String> =
+        saved_state.play_history.iter().cloned().collect();
+    let initial_play_history: HashSet<String> =
+        saved_state.play_history.iter().cloned().collect();
+
     let music_client = Arc::new(MusicClient::new().init().await.map_err(|e| e.to_string())?);
     let http_client = Arc::new(reqwest::Client::new());
 
@@ -1255,10 +1356,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         playback_state: PlaybackState::Idle,
         repeating: false,
         upcoming_track: None,
-        play_history: HashSet::new(),
-        play_history_queue: VecDeque::new(),
+        play_history: initial_play_history,
+        play_history_queue: initial_play_history_queue,
         previous_tracks: Vec::new(),
         rec_task: None,
+        rec_seed_cursor: 0,
         theme: initial_theme,
         wal_mtime: initial_mtime,
         last_theme_check: Instant::now(),
@@ -1552,7 +1654,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 AppEvent::RecommendationsLoaded(source_id, recs) => {
                     if state.current_track_id.as_deref() == Some(source_id.as_str()) {
                         if !recs.is_empty() {
-                            state.upcoming_track = Some(recs[0].clone());
+                            // Don't always take the first watch-queue result —
+                            // YT's queue for a given seed track is deterministic,
+                            // so always picking recs[0] means the same next song
+                            // every single time this track plays. Pick randomly
+                            // among the top few instead for variety.
+                            let pick_pool = recs.len().min(5);
+                            let pick_idx = rand::thread_rng().gen_range(0..pick_pool);
+                            state.upcoming_track = Some(recs[pick_idx].clone());
 
                             state.search_results = recs;
                             if state.active_list == ActiveList::Search {
@@ -1803,54 +1912,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                                         ))
                                                         .await;
                                                 } else if let Some(track_id) = current_track_id {
-                                                    if let Ok(queue) =
-                                                        client_clone.fetch_watch_queue(&track_id).await
-                                                    {
-                                                        let mut recs = Vec::new();
-                                                        for item in queue {
-                                                            if recs.len() >= rec_limit {
-                                                                break;
-                                                            }
-                                                            let vid = item.video_id;
-                                                            let artwork_url = item
-                                                                .thumbnails
-                                                                .into_iter()
-                                                                .max_by_key(|t| t.width)
-                                                                .map(|t| {
-                                                                    let mut url = t.url;
-                                                                    if url.contains("ggpht.com")
-                                                                        || url.contains(
-                                                                            "googleusercontent.com",
-                                                                        )
-                                                                    {
-                                                                        if let Some(idx) = url.find('=')
-                                                                        {
-                                                                            url.truncate(idx);
-                                                                        }
-                                                                        url.push_str(
-                                                                            "=w400-h400-l90-rj",
-                                                                        );
-                                                                    }
-                                                                    url
-                                                                });
-                                                            recs.push(SongResult {
-                                                                title: item.title,
-                                                                artist: item.artists.name,
-                                                                id: vid,
-                                                                artwork_url,
-                                                            });
-                                                        }
-                                                        let _ = tx_clone
-                                                            .send(AppEvent::CommandCompleted(
-                                                                "RAW RECOMMENDATIONS LOADED".into(),
-                                                                recs,
-                                                            ))
-                                                            .await;
-                                                    } else {
+                                                    let recs = fetch_recs_for_seed(
+                                                        &client_clone,
+                                                        &track_id,
+                                                        rec_limit,
+                                                    )
+                                                    .await;
+                                                    if recs.is_empty() {
                                                         let _ = tx_clone
                                                             .send(AppEvent::CommandError(
                                                                 "FAILED TO FETCH RECOMMENDATIONS"
                                                                     .into(),
+                                                            ))
+                                                            .await;
+                                                    } else {
+                                                        let _ = tx_clone
+                                                            .send(AppEvent::CommandCompleted(
+                                                                "RAW RECOMMENDATIONS LOADED".into(),
+                                                                recs,
                                                             ))
                                                             .await;
                                                     }
