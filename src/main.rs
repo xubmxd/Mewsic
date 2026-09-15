@@ -8,7 +8,6 @@ use crossterm::{
 use directories::ProjectDirs;
 use image::DynamicImage;
 use libmpv2::Mpv;
-use rand::Rng;
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Alignment, Constraint, Direction, Layout},
@@ -56,6 +55,15 @@ enum PlaybackState {
     Failed,
 }
 
+/// A manual skip landing before this many seconds of playback counts as an
+/// implicit dislike of the artist, not just "move along" — see the
+/// skip_track_bind handler and `disliked_artists`.
+const SKIP_DISLIKE_THRESHOLD_SECS: f64 = 20.0;
+
+/// Once the up-next queue has fewer than this many tracks left, top it up
+/// (extend-fetch) instead of waiting for it to run dry entirely.
+const QUEUE_REFILL_THRESHOLD: usize = 3;
+
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum ActiveList {
     Search,
@@ -67,7 +75,7 @@ enum AppEvent {
     SearchError(String),
     PlayingArtLoaded(String, DynamicImage),
     PreviewArtLoaded(String, DynamicImage),
-    RecommendationsLoaded(String, Vec<SongResult>),
+    RecommendationsLoaded(String, Vec<SongResult>, bool),
     CommandCompleted(String, Vec<SongResult>),
     ShowLikedSongs,
     CommandError(String),
@@ -125,7 +133,7 @@ struct SavedState {
     pub volume: f64,
     pub last_track: Option<SongResult>,
     #[serde(default)]
-    pub play_history: Vec<String>,
+    pub play_history: VecDeque<String>,
 }
 
 impl Default for SavedState {
@@ -133,7 +141,7 @@ impl Default for SavedState {
         Self {
             volume: 100.0,
             last_track: None,
-            play_history: Vec::new(),
+            play_history: VecDeque::new(),
         }
     }
 }
@@ -239,12 +247,21 @@ struct AppState {
     playback_duration: f64,
     playback_state: PlaybackState,
     repeating: bool,
-    upcoming_track: Option<SongResult>,
-    play_history: HashSet<String>,
-    play_history_queue: VecDeque<String>,
+    // Mirrors YT Music's own "Up next" list: populated in the order YT's
+    // watch-queue returns, consumed from the front as tracks play, and
+    // topped up (not replaced) while we're just following it. Only
+    // replaced outright on a deliberate jump to a new context.
+    upcoming_queue: VecDeque<SongResult>,
+    play_history: Arc<HashSet<Arc<str>>>,
+    play_history_queue: VecDeque<Arc<str>>,
     previous_tracks: Vec<SongResult>,
     rec_task: Option<JoinHandle<()>>,
-    rec_seed_cursor: u32,
+    // Artists the user visibly rejected (skipped within seconds of the
+    // track starting), most recent at back. Hard exclude in
+    // filter_preserve_order — a real dislike signal YT's own queue has no
+    // way to know about, so it's the one thing we still filter for
+    // ourselves. Cap 20 so it fades out rather than blacklisting forever.
+    disliked_artists: VecDeque<Arc<str>>,
     theme: AppTheme,
     wal_mtime: Option<SystemTime>,
     last_theme_check: Instant,
@@ -567,58 +584,45 @@ async fn fetch_recs_for_seed(client: &MusicClient, seed_id: &str, cap: usize) ->
     out
 }
 
-/// Blends two seed queues into one list, alternating roughly 2:1
-/// primary-to-secondary so the current track still drives most of the queue
-/// while the secondary seed (a liked song) injects some Spotify-mix-style
-/// variety. Dedupes against history and against itself; nothing here is
-/// buffered beyond the two input Vecs, which are consumed and dropped.
-fn interleave_dedupe(
-    primary: Vec<SongResult>,
-    secondary: Vec<SongResult>,
-    history: &HashSet<String>,
+/// Filters a fetched watch-queue down to what's actually new, preserving
+/// YT Music's own ordering — we're not reshuffling or re-ranking its
+/// results, just removing what we already know shouldn't play: songs
+/// already heard (`history`), songs already sitting further down our own
+/// queue (`already_queued`, so an extend-fetch can't duplicate an item),
+/// and artists the user visibly skipped away from (`disliked_artists`,
+/// hard exclude — a real dislike signal that YT's own queue has no way to
+/// know about). Everything else stays in the exact order YT returned it.
+fn filter_preserve_order(
+    tracks: Vec<SongResult>,
+    history: &HashSet<Arc<str>>,
+    disliked_artists: &VecDeque<Arc<str>>,
+    already_queued: &VecDeque<SongResult>,
     limit: usize,
 ) -> Vec<SongResult> {
-    let mut seen: HashSet<String> = HashSet::with_capacity(limit);
-    let mut recs = Vec::with_capacity(limit);
-    let mut p = primary.into_iter();
-    let mut s = secondary.into_iter();
+    let mut seen: HashSet<String> = HashSet::with_capacity(limit.min(tracks.len()));
+    let mut out: Vec<SongResult> = Vec::with_capacity(limit.min(tracks.len()));
 
-    let mut try_push = |recs: &mut Vec<SongResult>, seen: &mut HashSet<String>, item: SongResult| {
-        if !history.contains(&item.id) && seen.insert(item.id.clone()) {
-            recs.push(item);
-        }
-    };
-
-    loop {
-        if recs.len() >= limit {
+    for item in tracks {
+        if out.len() >= limit {
             break;
         }
-        let mut advanced = false;
-        for _ in 0..2 {
-            if recs.len() >= limit {
-                break;
-            }
-            match p.next() {
-                Some(item) => {
-                    advanced = true;
-                    try_push(&mut recs, &mut seen, item);
-                }
-                None => break,
-            }
+        if history.contains(item.id.as_str()) || seen.contains(item.id.as_str()) {
+            continue;
         }
-        if recs.len() >= limit {
-            break;
+        if already_queued.iter().any(|q| q.id == item.id) {
+            continue;
         }
-        if let Some(item) = s.next() {
-            advanced = true;
-            try_push(&mut recs, &mut seen, item);
+        if disliked_artists
+            .iter()
+            .any(|a| a.as_ref() == item.artist.as_str())
+        {
+            continue;
         }
-        if !advanced {
-            break;
-        }
+        seen.insert(item.id.clone());
+        out.push(item);
     }
 
-    recs
+    out
 }
 
 fn execute_play(
@@ -627,6 +631,14 @@ fn execute_play(
     tx: mpsc::Sender<AppEvent>,
     is_back: bool,
     start_paused: bool,
+    // true: this is a deliberate jump to a new context (manual pick, replay,
+    // going back) — wipe the up-next queue and reseed it from scratch, the
+    // same way YT Music replaces its whole "Up next" list when you click a
+    // different song. false: this track came from advancing through our
+    // own queue (skip/auto-advance) — leave the rest of the queue alone and
+    // only top it up once it's running low, the way YT just keeps playing
+    // down its existing radio list until you interrupt it.
+    reseed_queue: bool,
 ) {
     state.pending_auto_advance = false;
     let mut reused_art = None;
@@ -647,15 +659,23 @@ fn execute_play(
         }
     }
 
-    let track_id = track.id.clone();
-    if !state.play_history.contains(&track_id) {
+    // Arc<str> ids: one allocation shared (by refcount) between the queue
+    // and the set, instead of a separate String copy in each. Membership
+    // is checked by &str so replays of an already-known track never
+    // allocate at all. Arc::make_mut only deep-copies the HashSet itself
+    // (cheap: just refcounted pointers, no string data) and only if a
+    // rec_task from a previous track is still holding a snapshot.
+    if !state.play_history.contains(track.id.as_str()) {
+        let id_arc: Arc<str> = Arc::from(track.id.as_str());
         if state.play_history_queue.len() == 500 {
             if let Some(old_id) = state.play_history_queue.pop_front() {
-                state.play_history.remove(&old_id);
+                Arc::make_mut(&mut state.play_history).remove(&old_id);
+                state.saved_state.play_history.pop_front();
             }
         }
-        state.play_history_queue.push_back(track_id.clone());
-        state.play_history.insert(track_id.clone());
+        state.play_history_queue.push_back(id_arc.clone());
+        Arc::make_mut(&mut state.play_history).insert(id_arc);
+        state.saved_state.play_history.push_back(track.id.clone());
     }
 
     state.status_msg = format!("[PLAYBACK] Requested: {} | id={}", track.title, track.id);
@@ -671,8 +691,6 @@ fn execute_play(
     } else {
         let _ = state.mpv.set_property("pause", start_paused);
         state.saved_state.last_track = Some(track.clone());
-        state.saved_state.play_history =
-            state.play_history_queue.iter().cloned().collect();
         save_state(&state.saved_state);
 
         // New track = position 0 immediately. Without this the old track's
@@ -702,7 +720,11 @@ fn execute_play(
             trim_memory();
         }
 
-        state.upcoming_track = None;
+        if reseed_queue {
+            // Deliberate jump to a new context: the old queue belonged to
+            // whatever we were playing before and doesn't apply anymore.
+            state.upcoming_queue.clear();
+        }
         state.current_track_id = Some(track.id.clone());
 
         state.playing_gen.fetch_add(1, Ordering::Relaxed);
@@ -722,48 +744,65 @@ fn execute_play(
         }
 
         let limit = state.config.recommendation_limit;
-        if limit > 0 {
+        // Only actually go fetch if we're reseeding (new context, need a
+        // fresh list right away) or the existing queue is running low
+        // enough that it needs topping up. Otherwise we're mid-way through
+        // a queue YT already gave us — nothing to do, just keep playing
+        // down it, exactly like YT Music does until you interrupt it.
+        let needs_fetch = reseed_queue || state.upcoming_queue.len() < QUEUE_REFILL_THRESHOLD;
+        if limit > 0 && needs_fetch {
             let client_clone = state.client.clone();
+            // Arc::clone: bumps a refcount, doesn't copy the HashSet or any
+            // of its strings. The rec task reads through the same backing
+            // memory state holds; nothing is duplicated for the async move.
             let history_clone = state.play_history.clone();
+            let disliked_artists_clone = state.disliked_artists.clone();
+            // Snapshot of what's still queued, so an extend-fetch can't
+            // hand back something already waiting later in the queue.
+            // Empty on a reseed (queue was just cleared above), so this is
+            // correct in both cases without a branch.
+            let already_queued_clone = state.upcoming_queue.clone();
             let tx_rec = tx.clone();
             let source_track_id = track.id.clone();
-
-            // Rotate through liked-song ids to pick a secondary seed. liked_ids
-            // is always resident (just id strings, kept in RAM even when the
-            // full liked_songs Vec is unloaded), so this costs nothing extra
-            // memory-wise. Blending it in nudges the queue away from being a
-            // pure single-track radio and toward something that also reflects
-            // your overall taste, the way Spotify's mixes do.
-            let secondary_seed = if !state.liked_ids.is_empty() {
-                state.rec_seed_cursor = state.rec_seed_cursor.wrapping_add(1);
-                let idx = state.rec_seed_cursor as usize % state.liked_ids.len();
-                state
-                    .liked_ids
-                    .iter()
-                    .nth(idx)
-                    .filter(|id| *id != &source_track_id)
-                    .cloned()
-            } else {
-                None
-            };
+            let replace = reseed_queue;
 
             state.rec_task = Some(tokio::spawn(async move {
-                let recs = match secondary_seed {
-                    Some(seed2) => {
-                        let (primary, secondary) = tokio::join!(
-                            fetch_recs_for_seed(&client_clone, &source_track_id, limit * 2),
-                            fetch_recs_for_seed(&client_clone, &seed2, limit)
-                        );
-                        interleave_dedupe(primary, secondary, &history_clone, limit)
-                    }
-                    None => {
-                        let primary =
-                            fetch_recs_for_seed(&client_clone, &source_track_id, limit * 2).await;
-                        interleave_dedupe(primary, Vec::new(), &history_clone, limit)
-                    }
-                };
+                // Straight from YT Music's own watch-queue for this track,
+                // in its own order — this *is* "copy YouTube's
+                // recommendation engine". We only filter afterward, we
+                // never re-rank it ourselves. Small buffer over `limit` to
+                // absorb whatever the filter below removes.
+                let fetched =
+                    fetch_recs_for_seed(&client_clone, &source_track_id, limit + 6).await;
+                let mut recs = filter_preserve_order(
+                    fetched,
+                    &history_clone,
+                    &disliked_artists_clone,
+                    &already_queued_clone,
+                    limit,
+                );
+
+                // Autoplay must not starve: if everything got filtered out
+                // (e.g. this seed's whole watch queue is already in
+                // history), re-fetch ignoring history/queue-dedup so
+                // there's always something to play next, even if it's a
+                // repeat. Disliked artists stay hard-excluded even here —
+                // better a repeat than another track from an artist the
+                // user just skipped.
+                if recs.is_empty() {
+                    let fallback =
+                        fetch_recs_for_seed(&client_clone, &source_track_id, limit).await;
+                    recs = filter_preserve_order(
+                        fallback,
+                        &HashSet::<Arc<str>>::new(),
+                        &disliked_artists_clone,
+                        &VecDeque::<SongResult>::new(),
+                        limit,
+                    );
+                }
+
                 let _ = tx_rec
-                    .send(AppEvent::RecommendationsLoaded(source_track_id, recs))
+                    .send(AppEvent::RecommendationsLoaded(source_track_id, recs, replace))
                     .await;
             }));
         }
@@ -1182,7 +1221,7 @@ async fn sync_mpris(
 
     let fields = MprisPublicFields {
         status,
-        can_go_next: state.upcoming_track.is_some(),
+        can_go_next: !state.upcoming_queue.is_empty(),
         can_go_previous: !state.previous_tracks.is_empty(),
         title,
         artist,
@@ -1277,11 +1316,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let liked_ids: HashSet<String> = temp_liked.into_iter().map(|s| s.id).collect();
 
     // Restore cross-session play history so recommendations don't repeat
-    // songs already heard in a previous run.
-    let initial_play_history_queue: VecDeque<String> =
-        saved_state.play_history.iter().cloned().collect();
-    let initial_play_history: HashSet<String> =
-        saved_state.play_history.iter().cloned().collect();
+    // songs already heard in a previous run. Each id is allocated once as
+    // an Arc<str> and shared (by refcount) between the queue and the set,
+    // rather than stored as two independent String copies.
+    let initial_play_history_queue: VecDeque<Arc<str>> = saved_state
+        .play_history
+        .iter()
+        .map(|s| Arc::from(s.as_str()))
+        .collect();
+    let initial_play_history: Arc<HashSet<Arc<str>>> =
+        Arc::new(initial_play_history_queue.iter().cloned().collect());
 
     let music_client = Arc::new(MusicClient::new().init().await.map_err(|e| e.to_string())?);
     let http_client = Arc::new(reqwest::Client::new());
@@ -1355,12 +1399,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         playback_duration: 0.0,
         playback_state: PlaybackState::Idle,
         repeating: false,
-        upcoming_track: None,
+        upcoming_queue: VecDeque::new(),
         play_history: initial_play_history,
         play_history_queue: initial_play_history_queue,
         previous_tracks: Vec::new(),
         rec_task: None,
-        rec_seed_cursor: 0,
+        disliked_artists: VecDeque::new(),
         theme: initial_theme,
         wal_mtime: initial_mtime,
         last_theme_check: Instant::now(),
@@ -1389,7 +1433,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut startup_trim_pending = state.saved_state.last_track.is_some();
 
     if let Some(track) = state.saved_state.last_track.clone() {
-        execute_play(&mut state, track, tx.clone(), false, true);
+        execute_play(&mut state, track, tx.clone(), false, true, true);
         state.status_msg = format!(
             "SYS_STATUS: RESTORED -> {} // {} (PAUSED)",
             state.saved_state.last_track.as_ref().unwrap().title,
@@ -1651,19 +1695,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         ui_changed = true;
                     }
                 }
-                AppEvent::RecommendationsLoaded(source_id, recs) => {
+                AppEvent::RecommendationsLoaded(source_id, recs, replace) => {
                     if state.current_track_id.as_deref() == Some(source_id.as_str()) {
                         if !recs.is_empty() {
-                            // Don't always take the first watch-queue result —
-                            // YT's queue for a given seed track is deterministic,
-                            // so always picking recs[0] means the same next song
-                            // every single time this track plays. Pick randomly
-                            // among the top few instead for variety.
-                            let pick_pool = recs.len().min(5);
-                            let pick_idx = rand::thread_rng().gen_range(0..pick_pool);
-                            state.upcoming_track = Some(recs[pick_idx].clone());
+                            // replace: deliberate new context, the queue was
+                            // already cleared when this fetch was kicked off
+                            // — this is simply "here's YT's fresh Up-Next
+                            // list". !replace: we were just topping up an
+                            // in-progress queue, so append to the tail
+                            // instead of overwriting what's already queued.
+                            if replace {
+                                state.upcoming_queue = recs.into_iter().collect();
+                            } else {
+                                state.upcoming_queue.extend(recs);
+                            }
 
-                            state.search_results = recs;
+                            state.search_results =
+                                state.upcoming_queue.iter().cloned().collect();
                             if state.active_list == ActiveList::Search {
                                 state.needs_list_rebuild = true;
                                 state.clamp_selection();
@@ -1726,8 +1774,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     state.mpris_seek_pending = true;
                 }
                 MprisCommand::Next => {
-                    if let Some(next) = state.upcoming_track.clone() {
-                        execute_play(&mut state, next, tx.clone(), false, false);
+                    if let Some(next) = state.upcoming_queue.pop_front() {
+                        execute_play(&mut state, next, tx.clone(), false, false, false);
                     } else {
                         state.status_msg = String::from(
                             "SYS_STATUS: STILL CALCULATING NEXT TRACK... PLEASE WAIT.",
@@ -1736,7 +1784,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 }
                 MprisCommand::Previous => {
                     if let Some(prev) = state.previous_tracks.pop() {
-                        execute_play(&mut state, prev, tx.clone(), true, false);
+                        execute_play(&mut state, prev, tx.clone(), true, false, true);
                     } else {
                         state.status_msg =
                             String::from("SYS_STATUS: NO PREVIOUS TRACK AVAILABLE");
@@ -1807,12 +1855,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
         if replay_current {
             if let Some(curr) = state.saved_state.last_track.clone() {
-                execute_play(&mut state, curr, tx.clone(), true, false);
+                execute_play(&mut state, curr, tx.clone(), true, false, true);
                 is_dirty = true;
             }
         } else if auto_advance {
-            if let Some(next) = state.upcoming_track.clone() {
-                execute_play(&mut state, next, tx.clone(), false, false);
+            if let Some(next) = state.upcoming_queue.pop_front() {
+                execute_play(&mut state, next, tx.clone(), false, false, false);
                 is_dirty = true;
             } else {
                 state.pending_auto_advance = true;
@@ -1820,8 +1868,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 is_dirty = true;
             }
         } else if trigger_pending {
-            if let Some(next) = state.upcoming_track.clone() {
-                execute_play(&mut state, next, tx.clone(), false, false);
+            if let Some(next) = state.upcoming_queue.pop_front() {
+                execute_play(&mut state, next, tx.clone(), false, false, false);
                 is_dirty = true;
             }
         }
@@ -2078,7 +2126,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 if let Some(i) = state.list_state.selected() {
                                     if let Some(track) = state.active_results().get(i).cloned() {
                                         if !track.id.is_empty() {
-                                            execute_play(&mut state, track, tx.clone(), false, false);
+                                            execute_play(&mut state, track, tx.clone(), false, false, true);
                                         }
                                     }
                                 }
@@ -2168,8 +2216,37 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 }
                             }
                             KeyCode::Char(c) if c == state.config.skip_track_bind => {
-                                if let Some(next) = state.upcoming_track.clone() {
-                                    execute_play(&mut state, next, tx.clone(), false, false);
+                                // A skip within the first few seconds is a much
+                                // stronger "I don't want this" signal than a
+                                // normal skip later in the track — treat it as
+                                // an implicit dislike of the artist so the next
+                                // rec batch doesn't just walk further down the
+                                // same unwanted path (e.g. one bad hop into a
+                                // language/genre repeatedly reseeding itself).
+                                refresh_playback_position(&mut state);
+                                if state.playback_position < SKIP_DISLIKE_THRESHOLD_SECS {
+                                    if let Some(curr) = &state.saved_state.last_track {
+                                        if !curr.artist.is_empty() {
+                                            let artist: Arc<str> = Arc::from(curr.artist.as_str());
+                                            if state.disliked_artists.back() != Some(&artist) {
+                                                state.disliked_artists.push_back(artist.clone());
+                                                if state.disliked_artists.len() > 20 {
+                                                    state.disliked_artists.pop_front();
+                                                }
+                                            }
+                                            // Also purge it from what's already
+                                            // queued — those were fetched before
+                                            // we knew about the dislike, so the
+                                            // filter never got a chance to catch
+                                            // them.
+                                            state
+                                                .upcoming_queue
+                                                .retain(|t| t.artist.as_str() != artist.as_ref());
+                                        }
+                                    }
+                                }
+                                if let Some(next) = state.upcoming_queue.pop_front() {
+                                    execute_play(&mut state, next, tx.clone(), false, false, false);
                                 } else {
                                     state.status_msg = String::from(
                                         "SYS_STATUS: STILL CALCULATING NEXT TRACK... PLEASE WAIT.",
@@ -2181,7 +2258,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     let track_opt = state.active_results().get(i).cloned();
                                     if let Some(track) = track_opt {
                                         let title = track.title.clone();
-                                        state.upcoming_track = Some(track);
+                                        state.upcoming_queue.push_front(track);
                                         state.status_msg =
                                             format!("SYS_STATUS: OVERRIDE - QUEUED '{}' NEXT.", title);
                                     }
@@ -2189,7 +2266,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             }
                             KeyCode::Char(c) if c == state.config.play_previous_bind => {
                                 if let Some(prev) = state.previous_tracks.pop() {
-                                    execute_play(&mut state, prev, tx.clone(), true, false);
+                                    execute_play(&mut state, prev, tx.clone(), true, false, true);
                                 } else {
                                     state.status_msg =
                                         String::from("SYS_STATUS: NO PREVIOUS TRACK AVAILABLE");
@@ -2602,7 +2679,7 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
                         "[ REPEATING CURRENT TRACK ]".to_string(),
                         Style::default().fg(state.theme.primary),
                     )));
-                } else if let Some(up) = &state.upcoming_track {
+                } else if let Some(up) = state.upcoming_queue.front() {
                     lines.push(Line::from(Span::styled(
                         "[ UP NEXT ]".to_string(),
                         Style::default().fg(state.theme.primary),
