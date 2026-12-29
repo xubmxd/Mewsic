@@ -47,6 +47,138 @@ fn trim_memory() {
     }
 }
 
+// ============================================================================
+// Custom logo font (IcoMoon build of the Mewsic cat, codepoint U+F8000).
+//
+// The header glyph only renders if the terminal can fall back to this font,
+// which is why it used to show as a box "every other time": nothing ever
+// installed the font — it just sat in `fonts/` waiting for a manual setup.
+// The fix: the binary carries the TTF embedded and installs it into the
+// user's fontconfig fonts dir on startup, plus a fallback snippet so
+// fontconfig-based terminals (foot, kitty, alacritty, ghostty, wezterm)
+// actually pick the glyph up for PUA codepoints.
+// ============================================================================
+
+/// Embedded IcoMoon TTF containing the cat logo at U+F8000 (Supplementary
+/// PUA-A — verified unclaimed by every installed font, unlike U+E900 which
+/// 113 fonts cover and U+F0001 which 222 cover, mostly Nerd Fonts builds
+/// that would shadow our glyph in foot).
+const ICOMOON_TTF: &[u8] = include_bytes!("../fonts/fonts/icomoon.ttf");
+
+/// The logo codepoint inside the embedded font (`\f8000` in `fonts/style.css`).
+const LOGO_GLYPH: char = '\u{F8000}';
+
+/// Header text when the custom font can't be used. Plain ASCII cat face —
+/// renders in every monospace font, no install needed.
+const LOGO_FALLBACK: &str = "=^..^=";
+
+/// Liked-track marker. U+2665 lives in normal monospace fonts, unlike the
+/// old FontAwesome PUA heart which needed a patched font just like the logo.
+const LIKED_HEART: char = '\u{2665}';
+
+/// Appends the `icomoon` family as a fallback so PUA codepoints resolve to
+/// the embedded font instead of rendering as boxes.
+///
+/// Unconditional (no `family` test): foot queries fontconfig with its actual
+/// primary family (e.g. "Terminess Nerd Font"), not "monospace", so a
+/// monospace-only rule never fires there. Safe to apply globally — icomoon
+/// only carries PUA glyphs, so it can never hijack normal text shaping.
+const FONTCONFIG_SNIPPET: &str = r#"<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <!-- Installed by mewsic_rs: fall back to the bundled logo font. -->
+  <match target="pattern">
+    <edit name="family" mode="append"><string>icomoon</string></edit>
+  </match>
+</fontconfig>
+"#;
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum FontSetup {
+    /// Font file with matching bytes was already installed before this run,
+    /// so the already-running terminal had a chance to see it — use glyph.
+    Ready,
+    /// Font was (re)installed just now. The running terminal likely hasn't
+    /// picked it up via fontconfig yet — show ASCII this run, glyph after
+    /// a terminal restart.
+    Installed,
+    /// No HOME, unwritable dirs, etc. — stick to ASCII permanently.
+    Unavailable,
+}
+
+fn font_file_candidates(home: &std::path::Path) -> Vec<PathBuf> {
+    vec![
+        home.join(".local/share/fonts/mewsic-icomoon.ttf"),
+        home.join(".local/share/fonts/icomoon.ttf"),
+        home.join(".fonts/mewsic-icomoon.ttf"),
+        home.join(".fonts/icomoon.ttf"),
+    ]
+}
+
+fn ensure_fontconfig_snippet(home: &std::path::Path) {
+    // Best effort — a missing fc-cache or unwritable fontconfig dir must
+    // never break startup. Runs on every launch (not just fresh installs)
+    // so a manually-installed font still gets a working fallback chain.
+    let snippet_path = home.join(".config/fontconfig/conf.d/99-mewsic-icomoon.conf");
+    if let Some(parent) = snippet_path.parent() {
+        if fs::create_dir_all(parent).is_ok() {
+            let stale = fs::read_to_string(&snippet_path)
+                .map(|s| s != FONTCONFIG_SNIPPET)
+                .unwrap_or(true);
+            if stale {
+                let _ = fs::write(&snippet_path, FONTCONFIG_SNIPPET);
+            }
+        }
+    }
+    let _ = std::process::Command::new("fc-cache")
+        .arg("-f")
+        .arg(home.join(".local/share/fonts"))
+        .output();
+}
+
+fn ensure_custom_font_at(home: &std::path::Path) -> FontSetup {
+    // A byte-identical copy means the glyph data is available system-wide.
+    let mut present = false;
+    for candidate in font_file_candidates(home) {
+        if let Ok(bytes) = fs::read(&candidate) {
+            if bytes.as_slice() == ICOMOON_TTF {
+                present = true;
+                break;
+            }
+        }
+    }
+
+    // The fallback snippet must exist regardless of who installed the font:
+    // without it, terminals querying with their own primary family never
+    // resolve the PUA codepoint to icomoon (exactly the foot failure seen).
+    ensure_fontconfig_snippet(home);
+
+    if present {
+        return FontSetup::Ready;
+    }
+
+    let target = home.join(".local/share/fonts/mewsic-icomoon.ttf");
+    let dir_ready = target
+        .parent()
+        .map(fs::create_dir_all)
+        .is_some_and(|r| r.is_ok());
+    if !dir_ready || fs::write(&target, ICOMOON_TTF).is_err() {
+        return FontSetup::Unavailable;
+    }
+
+    FontSetup::Installed
+}
+
+/// Installs/checks the bundled logo font under the real `$HOME`.
+/// Returns `Unavailable` (ASCII header) when `$HOME` is missing so startup
+/// never fails because of font handling.
+fn ensure_custom_font() -> FontSetup {
+    match std::env::var("HOME") {
+        Ok(home) => ensure_custom_font_at(std::path::Path::new(&home)),
+        Err(_) => FontSetup::Unavailable,
+    }
+}
+
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum PlaybackState {
     Idle,
@@ -64,6 +196,16 @@ const SKIP_DISLIKE_THRESHOLD_SECS: f64 = 20.0;
 /// (extend-fetch) instead of waiting for it to run dry entirely.
 const QUEUE_REFILL_THRESHOLD: usize = 3;
 
+/// How long a track may sit in `Loading` with a URL handed to mpv before the
+/// UI assumes the load is dead and retries it. Resolution has its own
+/// per-attempt timeouts and sets `load_start_time = None` while running, so
+/// this only covers mpv actually opening an already-resolved stream.
+const LOAD_TIMEOUT_SECS: u64 = 20;
+
+/// Maximum number of times a playback failure (bad load, failed resolve) is
+/// retried before skipping the track.
+const MAX_PLAYBACK_RETRIES: u8 = 3;
+
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum ActiveList {
     Search,
@@ -79,6 +221,10 @@ enum AppEvent {
     CommandCompleted(String, Vec<SongResult>),
     ShowLikedSongs,
     CommandError(String),
+    /// Result of a background stream-URL resolution (see `resolve_stream_url`).
+    /// Carries the track id it was resolved for so a result that lands after
+    /// the user already moved on can be dropped (or kept as a prefetch).
+    StreamResolved(String, Result<String, String>),
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
@@ -106,6 +252,7 @@ struct AppConfig {
     pub repeat_bind: char,
     pub like_list_bind: char,
     pub like_current_bind: char,
+    pub custom_logo_glyph: bool,
 }
 
 impl Default for AppConfig {
@@ -124,6 +271,7 @@ impl Default for AppConfig {
             repeat_bind: 'r',
             like_list_bind: 'L',
             like_current_bind: 'l',
+            custom_logo_glyph: true,
         }
     }
 }
@@ -264,12 +412,27 @@ struct AppState {
     disliked_artists: VecDeque<Arc<str>>,
     theme: AppTheme,
     wal_mtime: Option<SystemTime>,
+    /// Whether the header may use the U+E900 custom glyph (font was already
+    /// installed before this run) or must use the ASCII fallback.
+    logo_glyph: bool,
     last_theme_check: Instant,
     preview_gen: Arc<AtomicU64>,
     playing_gen: Arc<AtomicU64>,
     pending_auto_advance: bool,
     retry_count: u8,
     load_start_time: Option<Instant>,
+    /// Resolved direct-audio URLs, keyed by track id. A hit means we can
+    /// hand mpv a URL it can open in well under a second instead of paying
+    /// for another yt-dlp round trip (or, before, a watch URL mpv has to
+    /// extract all over again).
+    stream_cache: HashMap<String, CachedStream>,
+    resolve_task: Option<JoinHandle<()>>,
+    /// Whether yt-dlp is on PATH. Never changes during a run; without it we
+    /// fall back to handing mpv the watch URL and letting its ytdl hook try.
+    ytdlp_available: bool,
+    /// Track id a background prefetch is currently resolving for, so the same
+    /// next track isn't resolved twice in parallel.
+    prefetch_id: Option<String>,
     // Set on any discontinuous position change (seek, track change, stop)
     // so the next sync_mpris call emits MPRIS Seeked, telling clients that
     // interpolate Position locally (lyrics widgets, playerctl, etc.) to
@@ -347,6 +510,29 @@ impl AppState {
         }
 
         self.last_nav_time = Some(Instant::now());
+    }
+}
+
+/// Opt-in playback log (`MEWSIC_DEBUG=1`), appended to the cache dir.
+///
+/// Playback failures are intermittent and the status bar forgets them the
+/// moment the next message arrives, so a line per resolve / load / retry is
+/// what makes "it failed again" actually diagnosable. Off by default so a
+/// normal run writes nothing.
+fn debug_log(msg: &str) {
+    if std::env::var_os("MEWSIC_DEBUG").is_none() {
+        return;
+    }
+    let Some(dir) = ProjectDirs::from("com", "mewsic", "mewsic_rs")
+        .map(|d| d.cache_dir().to_path_buf())
+    else {
+        return;
+    };
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("playback.log");
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = writeln!(file, "{}", msg);
     }
 }
 
@@ -625,6 +811,354 @@ fn filter_preserve_order(
     out
 }
 
+// ============================================================================
+// Stream URL resolution.
+//
+// Playback used to hand mpv the bare watch URL and let its ytdl_hook shell
+// out to yt-dlp. Two things wrong with that:
+//   * it is slow. mpv's hook waits 3s for the stream to "become available"
+//     before it even invokes yt-dlp, and yt-dlp itself needs ~4-5s, so a
+//     track took ~10s to open — right on top of the 10s load timeout the UI
+//     enforced. Healthy tracks were declared failed and skipped.
+//   * the extraction client was whatever yt-dlp picked, with no fallback of
+//     our own. Pinning one (player_client=android) is a dead end: YouTube
+//     periodically stops serving audio formats to any given client, which
+//     is exactly the "Requested format is not available" failure that pin
+//     produced.
+//
+// So resolve here instead: ask yt-dlp for the direct audio URL, walking a
+// list of player clients (default first, since yt-dlp's own rotation tracks
+// YouTube's changes, the rest as escape hatches), cache the signed URL, and
+// give mpv the resolved URL directly. mpv then opens in well under a second.
+// ============================================================================
+
+/// Player clients to try, in order. `default` means "don't pass
+/// extractor-args at all" and lets yt-dlp use its own rotation. Only clients
+/// that actually serve audio formats belong here: pinning `android`, `ios`,
+/// `tv` or `web_safari` currently fails with "Requested format is not
+/// available", and retries that rotated onto those clients turned a single
+/// transient failure into a guaranteed dead end. `mweb` is the one pinned
+/// client that still works.
+const YTDL_PLAYER_CLIENTS: &[&str] = &["default", "mweb"];
+
+/// Cap on a single yt-dlp extraction attempt.
+const YTDL_ATTEMPT_TIMEOUT_SECS: u64 = 20;
+
+/// Total extraction+validation attempts one resolution may make before
+/// giving up. Normally the first attempt succeeds immediately; the extras
+/// cover a transient YouTube/network hiccup.
+const YTDL_MAX_RESOLVE_ATTEMPTS: usize = 3;
+
+/// googlevideo URLs are signed with an expiry hours away, so a 30 min cache
+/// is comfortably inside it and makes replays / "back" free.
+const STREAM_URL_TTL: Duration = Duration::from_secs(30 * 60);
+const STREAM_CACHE_CAP: usize = 32;
+
+/// How long to poll a freshly extracted googlevideo URL before declaring it
+/// unusable. The 403 warm-up window is ~1-2s, so this leaves plenty of room
+/// while still failing over to a fresh extraction reasonably quickly.
+const STREAM_READY_TIMEOUT_SECS: u64 = 8;
+
+#[derive(Clone)]
+struct CachedStream {
+    url: String,
+    fetched_at: Instant,
+}
+
+/// Errors no other player client can fix — the video itself is gone or
+/// restricted. Walking the rest of the client list would just burn ~25s.
+fn is_permanent_extract_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    [
+        "video unavailable",
+        "private video",
+        "has been removed",
+        "confirm your age",
+        "must sign in",
+        "members-only",
+        "copyright",
+    ]
+    .iter()
+    .any(|needle| m.contains(needle))
+}
+
+/// One yt-dlp extraction attempt, pinned to a single player client.
+///
+/// NOTE: use `-g` (get-url) and never `--print "%(url)s"`. `--print` implies
+/// `--simulate`, which hands back the *untransformed* URL: the throttling
+/// nonce (`n=`) is left unsolved and googlevideo answers that with HTTP 403 —
+/// the exact reason every track failed even though extraction "succeeded".
+/// `-g` goes through the same path a real download does, so the URL it
+/// prints is the one that actually plays.
+async fn ytdlp_extract(track_id: &str, client: &str) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new("yt-dlp");
+    cmd.arg("--no-playlist")
+        .arg("--no-warnings")
+        .arg("--no-progress")
+        .arg("-f")
+        .arg("bestaudio/best")
+        .arg("-g");
+    if client != "default" {
+        cmd.arg("--extractor-args")
+            .arg(format!("youtube:player_client={}", client));
+    }
+    cmd.arg(format!("https://www.youtube.com/watch?v={}", track_id));
+
+    let out = match tokio::time::timeout(
+        Duration::from_secs(YTDL_ATTEMPT_TIMEOUT_SECS),
+        cmd.output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => return Err(format!("yt-dlp could not be started: {}", e)),
+        Err(_) => {
+            return Err(format!(
+                "yt-dlp timed out after {}s",
+                YTDL_ATTEMPT_TIMEOUT_SECS
+            ))
+        }
+    };
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = stderr
+            .lines()
+            .find(|l| l.starts_with("ERROR"))
+            .unwrap_or("yt-dlp failed with no error message")
+            .trim()
+            .to_string();
+        return Err(msg);
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // `-g` prints one URL per selected stream. `bestaudio/best` picks a
+    // single audio format, so normally there is exactly one line; if a muxed
+    // format were selected the audio URL is the one we want, and it is the
+    // last line either way.
+    let url = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .last()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !url.starts_with("http") {
+        return Err(String::from("yt-dlp returned no audio URL"));
+    }
+    Ok(url)
+}
+
+fn stream_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_secs(4))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Freshly extracted googlevideo URLs are not immediately usable: for the
+/// first ~1-2 seconds YouTube's CDN answers them with HTTP 403, and then
+/// starts serving 206. mpv gives up on the first 403, which is why tracks
+/// resolved "successfully" and then failed to load.
+///
+/// Probe the URL with a 2-byte Range request until it returns a 2xx. This
+/// both confirms the URL is playable and warms the edge so mpv's real
+/// request succeeds first try.
+async fn wait_for_stream_ready(client: &reqwest::Client, url: &str) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(STREAM_READY_TIMEOUT_SECS);
+    let mut delay_ms = 200u64;
+
+    loop {
+        let failure = match client
+            .get(url)
+            .header(reqwest::header::RANGE, "bytes=0-1")
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    // Drain the tiny 2-byte range body so the connection can
+                    // return to the pool cleanly.
+                    let _ = resp.bytes().await;
+                    return Ok(());
+                }
+                format!("HTTP {}", status.as_u16())
+            }
+            Err(e) => format!("request failed: {}", e),
+        };
+
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "stream URL not ready after {}s ({})",
+                STREAM_READY_TIMEOUT_SECS, failure
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        delay_ms = (delay_ms * 3 / 2).min(1000);
+    }
+}
+
+/// Resolves a track to a verified, immediately playable direct audio URL.
+///
+/// Tries `default` first (yt-dlp's own maintained client rotation), then
+/// falls back to `mweb` if extraction fails. A freshly extracted URL is
+/// probed until the googlevideo 403 warm-up window clears; only URLs that
+/// actually answer 2xx are handed to mpv.
+async fn resolve_stream_url(track_id: &str) -> Result<String, String> {
+    let http = stream_http_client();
+    let mut last_err = String::from("no player client succeeded");
+
+    for attempt in 0..YTDL_MAX_RESOLVE_ATTEMPTS {
+        let client = YTDL_PLAYER_CLIENTS[attempt % YTDL_PLAYER_CLIENTS.len()];
+        match ytdlp_extract(track_id, client).await {
+            Ok(found) => match wait_for_stream_ready(http, &found).await {
+                Ok(()) => return Ok(found),
+                Err(e) => last_err = format!("{} (client {})", e, client),
+            },
+            Err(e) => {
+                if is_permanent_extract_error(&e) {
+                    return Err(e);
+                }
+                last_err = format!("{} (client {})", e, client);
+            }
+        }
+        if attempt + 1 < YTDL_MAX_RESOLVE_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    }
+    Err(last_err)
+}
+
+impl AppState {
+    /// A still-valid resolved URL for `track_id`, if we have one.
+    fn cached_stream(&mut self, track_id: &str) -> Option<CachedStream> {
+        let fresh = match self.stream_cache.get(track_id) {
+            Some(entry) if entry.fetched_at.elapsed() < STREAM_URL_TTL => true,
+            Some(_) => false,
+            None => return None,
+        };
+        if !fresh {
+            self.stream_cache.remove(track_id);
+            return None;
+        }
+        self.stream_cache.get(track_id).cloned()
+    }
+
+    fn remember_stream(&mut self, track_id: &str, url: String) {
+        if self.stream_cache.len() >= STREAM_CACHE_CAP && !self.stream_cache.contains_key(track_id)
+        {
+            if let Some(oldest) = self
+                .stream_cache
+                .iter()
+                .min_by_key(|(_, v)| v.fetched_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.stream_cache.remove(&oldest);
+            }
+        }
+        self.stream_cache.insert(
+            track_id.to_string(),
+            CachedStream {
+                url,
+                fetched_at: Instant::now(),
+            },
+        );
+    }
+}
+
+/// Hands mpv a resolved URL. Restarts the load timeout from here, so the
+/// budget covers mpv actually opening the stream rather than the whole
+/// resolution round trip.
+fn load_stream_url(state: &mut AppState, url: &str) {
+    state.playback_state = PlaybackState::Loading;
+    state.load_start_time = Some(Instant::now());
+    debug_log(&format!(
+        "load_stream_url host={}",
+        url.split('/').nth(2).unwrap_or("?")
+    ));
+    if let Err(e) = state.mpv.command("loadfile", &[url, "replace"]) {
+        debug_log(&format!("loadfile command failed: {}", e));
+        state.status_msg = format!("[PLAYBACK] Playback failed: {}", e);
+        state.playback_state = PlaybackState::Failed;
+    }
+}
+
+/// Kicks off a background resolution for `track_id`.
+fn spawn_stream_resolution(
+    state: &mut AppState,
+    track_id: String,
+    tx: mpsc::Sender<AppEvent>,
+) {
+    if let Some(task) = state.resolve_task.take() {
+        task.abort();
+    }
+    // Resolution has its own per-attempt timeouts; don't let the mpv load
+    // timeout fire while yt-dlp is still working and race a duplicate retry.
+    state.load_start_time = None;
+    state.resolve_task = Some(tokio::spawn(async move {
+        let result = resolve_stream_url(&track_id).await;
+        match &result {
+            Ok(_) => debug_log(&format!("resolve ok id={}", track_id)),
+            Err(e) => debug_log(&format!("resolve FAILED id={}: {}", track_id, e)),
+        }
+        let _ = tx.send(AppEvent::StreamResolved(track_id, result)).await;
+    }));
+}
+
+/// Warms the URL for the head of the up-next queue in the background, so the
+/// next skip or auto-advance is instant instead of another ~5s resolve.
+/// Fired whenever a track starts and whenever the queue is (re)filled, since
+/// a cache-hit start never gets a `StreamResolved` of its own to hook into.
+fn prefetch_next_track(state: &mut AppState, tx: mpsc::Sender<AppEvent>) {
+    if !state.ytdlp_available {
+        return;
+    }
+    let Some(next) = state.upcoming_queue.front() else {
+        return;
+    };
+    let next_id = next.id.clone();
+    if state.stream_cache.contains_key(&next_id)
+        || state.prefetch_id.as_deref() == Some(next_id.as_str())
+    {
+        return;
+    }
+    state.prefetch_id = Some(next_id.clone());
+    tokio::spawn(async move {
+        let resolved = resolve_stream_url(&next_id).await;
+        let _ = tx.send(AppEvent::StreamResolved(next_id, resolved)).await;
+    });
+}
+
+/// One retry of whatever track we last asked mpv to play: drop any cached
+/// URL (the attempt that just failed makes it untrustworthy) and resolve
+/// again, advancing through the client list so the retry doesn't repeat the
+/// client that just failed. Without yt-dlp we fall back to reloading the
+/// watch URL and letting mpv's ytdl hook try again.
+fn retry_current_track(state: &mut AppState, tx: mpsc::Sender<AppEvent>) {
+    let Some(track) = state.saved_state.last_track.as_ref() else {
+        return;
+    };
+    let track_id = track.id.clone();
+    debug_log(&format!(
+        "retry id={} attempt={}",
+        track_id, state.retry_count
+    ));
+    state.stream_cache.remove(&track_id);
+    state.playback_state = PlaybackState::Loading;
+    if state.ytdlp_available {
+        spawn_stream_resolution(state, track_id, tx);
+    } else {
+        state.load_start_time = Some(Instant::now());
+        let url = format!("https://www.youtube.com/watch?v={}", track_id);
+        let _ = state.mpv.command("loadfile", &[&url, "replace"]);
+    }
+}
+
 fn execute_play(
     state: &mut AppState,
     track: SongResult,
@@ -679,16 +1213,43 @@ fn execute_play(
     }
 
     state.status_msg = format!("[PLAYBACK] Requested: {} | id={}", track.title, track.id);
-    let url = format!("https://www.youtube.com/watch?v={}", track.id);
 
     state.playback_state = PlaybackState::Loading;
     state.retry_count = 0;
-    state.load_start_time = Some(Instant::now());
+    state.load_start_time = None;
 
-    if let Err(e) = state.mpv.command("loadfile", &[&url, "replace"]) {
-        state.status_msg = format!("[PLAYBACK] Playback failed: {}", e);
-        state.playback_state = PlaybackState::Failed;
+    // Resolve first, then hand mpv a direct audio URL. A cache hit (this
+    // track was played or prefetched recently) skips the yt-dlp round trip
+    // entirely; otherwise resolution happens in the background and the
+    // main loop loads the track when StreamResolved lands. `load_stream_url`
+    // starts the mpv load timeout once a verified URL is actually handed over.
+    let playback_started = if state.ytdlp_available {
+        match state.cached_stream(&track.id) {
+            Some(cached) => {
+                load_stream_url(state, &cached.url);
+                state.playback_state != PlaybackState::Failed
+            }
+            None => {
+                spawn_stream_resolution(state, track.id.clone(), tx.clone());
+                state.status_msg = format!("[PLAYBACK] Resolving stream: {}", track.title);
+                true
+            }
+        }
     } else {
+        // No yt-dlp on PATH: fall back to giving mpv the watch URL and
+        // letting its own ytdl hook try, which is the old behaviour.
+        state.load_start_time = Some(Instant::now());
+        let url = format!("https://www.youtube.com/watch?v={}", track.id);
+        if let Err(e) = state.mpv.command("loadfile", &[&url, "replace"]) {
+            state.status_msg = format!("[PLAYBACK] Playback failed: {}", e);
+            state.playback_state = PlaybackState::Failed;
+            false
+        } else {
+            true
+        }
+    };
+
+    if playback_started {
         let _ = state.mpv.set_property("pause", start_paused);
         state.saved_state.last_track = Some(track.clone());
         save_state(&state.saved_state);
@@ -806,6 +1367,11 @@ fn execute_play(
                     .await;
             }));
         }
+
+        // A cache-hit start gets no `StreamResolved` of its own, so warm the
+        // next track from here as well (no-op when the queue is still empty —
+        // the RecommendationsLoaded handler picks it up then).
+        prefetch_next_track(state, tx);
     }
 }
 
@@ -1330,13 +1896,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let music_client = Arc::new(MusicClient::new().init().await.map_err(|e| e.to_string())?);
     let http_client = Arc::new(reqwest::Client::new());
 
+    // yt-dlp is what turns a track id into a playable URL — see
+    // `resolve_stream_url`. Detected once here; if it is missing we fall back
+    // to handing mpv the watch URL and letting its own ytdl hook try.
+    let ytdlp_available = std::process::Command::new("yt-dlp")
+        .arg("--version")
+        .output()
+        .is_ok();
+
     let mpv = Mpv::new()?;
-    mpv.set_property("ytdl", true)?;
-    mpv.set_property("ytdl-format", "bestaudio/best")?;
-    mpv.set_property(
-        "ytdl-raw-options",
-        "extractor-args=youtube:player_client=android",
-    )?;
+    // Tracks normally get a verified direct audio URL from `resolve_stream_url`,
+    // so mpv's ytdl hook is unnecessary there — and on a genuine failure its
+    // extra yt-dlp subprocess only delays the error event. Keep it enabled
+    // solely for the fallback path where yt-dlp isn't installed on PATH.
+    let use_mpv_ytdl = !ytdlp_available;
+    mpv.set_property("ytdl", use_mpv_ytdl)?;
+    if use_mpv_ytdl {
+        mpv.set_property("ytdl-format", "bestaudio/best")?;
+    }
     mpv.set_property("video", false)?;
     mpv.set_property("vo", "null")?;
     mpv.set_property("hwdec", "no")?;
@@ -1348,6 +1925,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     mpv.set_property("ad-lavc-threads", 1_i64)?;
     mpv.set_property("audio-buffer", 0.2)?;
     let _ = mpv.set_property("volume", saved_state.volume);
+    // Same opt-in flag as `debug_log`: mpv's own log is what explains a track
+    // that resolved fine but never loads.
+    if std::env::var_os("MEWSIC_DEBUG").is_some() {
+        let _ = mpv.set_property("msg-level", "all=info");
+        if let Some(dir) = ProjectDirs::from("com", "mewsic", "mewsic_rs")
+            .map(|d| d.cache_dir().to_path_buf())
+        {
+            let _ = fs::create_dir_all(&dir);
+            let _ = mpv.set_property("log-file", dir.join("mpv.log").to_string_lossy().as_ref());
+        }
+    }
 
     let (tx, mut rx) = mpsc::channel::<AppEvent>(8);
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)));
@@ -1359,6 +1947,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
         initial_mtime = Some(mtime);
     }
 
+    // Install (or verify) the bundled logo font. Only a font that predates
+    // this run is safe to reference — a just-installed font isn't visible
+    // to the already-running terminal yet, so the header falls back to
+    // ASCII until the terminal restarts and picks it up via fontconfig.
+    let font_setup = ensure_custom_font();
+    let logo_glyph = config.custom_logo_glyph && font_setup == FontSetup::Ready;
+    let status_msg = match font_setup {
+        FontSetup::Installed => format!(
+            "SYS_STATUS: LOGO FONT INSTALLED → restart terminal for glyph. [LIMIT: {}] Press 'i' to search, ':' for commands.",
+            config.search_limit
+        ),
+        _ => format!(
+            "SYS_STATUS: READY. [LIMIT: {}] Press 'i' to search, ':' for commands.",
+            config.search_limit
+        ),
+    };
+
     let mut state = AppState {
         input_mode: false,
         input_text: String::new(),
@@ -1369,10 +1974,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         cached_list_width: 0,
         cached_list_text: Vec::new(),
 
-        status_msg: format!(
-            "SYS_STATUS: READY. [LIMIT: {}] Press 'i' to search, ':' for commands.",
-            config.search_limit
-        ),
+        status_msg,
         config,
         list_state: ListState::default(),
         mpv,
@@ -1407,12 +2009,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         disliked_artists: VecDeque::new(),
         theme: initial_theme,
         wal_mtime: initial_mtime,
+        logo_glyph,
         last_theme_check: Instant::now(),
         preview_gen: Arc::new(AtomicU64::new(0)),
         playing_gen: Arc::new(AtomicU64::new(0)),
         pending_auto_advance: false,
         retry_count: 0,
         load_start_time: None,
+        stream_cache: HashMap::new(),
+        resolve_task: None,
+        ytdlp_available,
+        prefetch_id: None,
         mpris_seek_pending: false,
     };
 
@@ -1464,6 +2071,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 state.rec_task = None;
             }
         }
+        if let Some(task) = &state.resolve_task {
+            if task.is_finished() {
+                state.resolve_task = None;
+            }
+        }
 
         if state.last_theme_check.elapsed() >= Duration::from_secs(2) {
             state.last_theme_check = Instant::now();
@@ -1496,18 +2108,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
         if state.playback_state == PlaybackState::Loading {
             if let Some(start) = state.load_start_time {
-                if start.elapsed() >= Duration::from_secs(10) {
-                    if state.retry_count < 3 {
+                if start.elapsed() >= Duration::from_secs(LOAD_TIMEOUT_SECS) {
+                    if state.retry_count < MAX_PLAYBACK_RETRIES {
                         state.retry_count += 1;
                         state.status_msg = format!(
-                            "[PLAYBACK] Fetch timed out. Retrying ({}/3)...",
-                            state.retry_count
+                            "[PLAYBACK] Load timed out. Retrying ({}/{})...",
+                            state.retry_count, MAX_PLAYBACK_RETRIES
                         );
-                        if let Some(track) = &state.saved_state.last_track {
-                            let url = format!("https://www.youtube.com/watch?v={}", track.id);
-                            let _ = state.mpv.command("loadfile", &[&url, "replace"]);
-                            state.load_start_time = Some(Instant::now());
-                        }
+                        retry_current_track(&mut state, tx.clone());
                         is_dirty = true;
                     } else {
                         state.status_msg =
@@ -1526,7 +2134,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             if let Ok(event) = event_result {
                 let mut ui_changed = false;
                 match event {
-                    libmpv2::events::Event::EndFile(reason) => match reason {
+                    libmpv2::events::Event::EndFile(reason) => match { debug_log(&format!("EndFile reason={}", reason)); reason } {
                         0 => {
                             if state.playback_state == PlaybackState::Playing {
                                 state.status_msg =
@@ -1550,23 +2158,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 || state.playback_state == PlaybackState::Playing
                             {
                                 if reason_code == 4 {
-                                    if state.retry_count < 3 {
+                                    if state.retry_count < MAX_PLAYBACK_RETRIES {
                                         state.retry_count += 1;
                                         state.status_msg = format!(
-                                            "[PLAYBACK] Stream failed. Retrying ({}/3)...",
-                                            state.retry_count
+                                            "[PLAYBACK] Stream failed. Retrying ({}/{})...",
+                                            state.retry_count, MAX_PLAYBACK_RETRIES
                                         );
-
-                                        if let Some(track) = &state.saved_state.last_track {
-                                            let url = format!(
-                                                "https://www.youtube.com/watch?v={}",
-                                                track.id
-                                            );
-                                            let _ =
-                                                state.mpv.command("loadfile", &[&url, "replace"]);
-                                            state.playback_state = PlaybackState::Loading;
-                                            state.load_start_time = Some(Instant::now());
-                                        }
+                                        retry_current_track(&mut state, tx.clone());
                                         ui_changed = true;
                                     } else {
                                         state.status_msg = String::from(
@@ -1588,6 +2186,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         }
                     },
                     libmpv2::events::Event::FileLoaded => {
+                        debug_log(&format!(
+                            "FileLoaded state={:?}",
+                            state.playback_state
+                        ));
                         if state.playback_state == PlaybackState::Loading {
                             state.playback_state = PlaybackState::Playing;
                             state.retry_count = 0;
@@ -1725,6 +2327,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                 state.status_msg =
                                     String::from("SYS_STATUS: RECOMMENDATIONS LOADED.");
                             }
+                            // The queue just changed — warm whatever is now
+                            // at its head.
+                            prefetch_next_track(&mut state, tx.clone());
                             ui_changed = true;
                         } else if state.pending_auto_advance {
                             state.pending_auto_advance = false;
@@ -1743,6 +2348,73 @@ async fn main() -> Result<(), Box<dyn Error>> {
                             source_id
                         );
                         ui_changed = true;
+                    }
+                }
+                AppEvent::StreamResolved(track_id, result) => {
+                    if state.current_track_id.as_deref() == Some(track_id.as_str()) {
+                        match result {
+                            Ok(url) => {
+                                if state.prefetch_id.as_deref() == Some(track_id.as_str()) {
+                                    state.prefetch_id = None;
+                                }
+                                // If a prefetch and the foreground resolve both
+                                // land for this track, the second result must
+                                // only refresh the cache — reloading the URL
+                                // would restart the song from the beginning.
+                                let already_active = state.stream_cache.contains_key(&track_id)
+                                    && matches!(
+                                        state.playback_state,
+                                        PlaybackState::Loading | PlaybackState::Playing
+                                    );
+                                state.remember_stream(&track_id, url.clone());
+                                if !already_active {
+                                    load_stream_url(&mut state, &url);
+                                    state.status_msg = format!(
+                                        "[PLAYBACK] Stream resolved: id={}",
+                                        track_id
+                                    );
+                                }
+
+                                prefetch_next_track(&mut state, tx.clone());
+                                ui_changed = true;
+                            }
+                            Err(err) => {
+                                // resolve_stream_url already tried its own
+                                // extraction/validation fallbacks; retry the
+                                // whole resolution a few times in case the
+                                // network or yt-dlp hit a transient hitch.
+                                if state.retry_count < MAX_PLAYBACK_RETRIES {
+                                    state.retry_count += 1;
+                                    state.status_msg = format!(
+                                        "[PLAYBACK] Stream fetch failed ({}) — retrying ({}/{})",
+                                        err, state.retry_count, MAX_PLAYBACK_RETRIES
+                                    );
+                                    retry_current_track(&mut state, tx.clone());
+                                } else {
+                                    state.status_msg = format!(
+                                        "[PLAYBACK] Stream permanently failed: {} — skipping...",
+                                        err
+                                    );
+                                    state.playback_state = PlaybackState::Failed;
+                                    state.retry_count = 0;
+                                    state.load_start_time = None;
+                                    auto_advance = true;
+                                }
+                                ui_changed = true;
+                            }
+                        }
+                    } else {
+                        // Resolved for a track we're not on (a prefetch, or
+                        // the user skipped away mid-resolve). Keep a good URL
+                        // warm so picking it up later is instant; a failure
+                        // here is fine to swallow — the track resolves for
+                        // real when it's actually played.
+                        if state.prefetch_id.as_deref() == Some(track_id.as_str()) {
+                            state.prefetch_id = None;
+                        }
+                        if let Ok(url) = result {
+                            state.remember_stream(&track_id, url);
+                        }
                     }
                 }
             }
@@ -1846,6 +2518,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 t.abort();
             }
             if let Some(t) = state.rec_task.take() {
+                t.abort();
+            }
+            if let Some(t) = state.resolve_task.take() {
                 t.abort();
             }
             state.playing_art = None;
@@ -2395,7 +3070,12 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
         .split(main_layout[1]);
 
-    let header = Paragraph::new("  Mewsic")
+    let header_text = if state.logo_glyph {
+        format!("{}  Mewsic", LOGO_GLYPH)
+    } else {
+        format!("{}  Mewsic", LOGO_FALLBACK)
+    };
+    let header = Paragraph::new(header_text)
         .alignment(Alignment::Center)
         .style(
             Style::default()
@@ -2459,7 +3139,7 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
         for track in state.active_results() {
             let mut s = format!(" {} // {}", track.title, track.artist);
             if !track.id.is_empty() && state.liked_ids.contains(&track.id) {
-                s = format!("  {}", s.trim_start());
+                s = format!("{} {}", LIKED_HEART, s.trim_start());
             }
 
             let mut lines = Vec::new();
@@ -2640,13 +3320,17 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
 
     let track_info = match display_track {
         Some(ref track) => {
-            let mut label = if is_preview { "PREVIEW" } else { "NOW PLAYING" };
+            let mut label = if is_preview {
+                String::from("PREVIEW")
+            } else {
+                String::from("NOW PLAYING")
+            };
 
             if !track.id.is_empty() && state.liked_ids.contains(&track.id) {
                 label = if is_preview {
-                    "  PREVIEW"
+                    format!("{} PREVIEW", LIKED_HEART)
                 } else {
-                    "  NOW PLAYING"
+                    format!("{} NOW PLAYING", LIKED_HEART)
                 };
             }
 
@@ -2769,4 +3453,51 @@ fn ui(f: &mut ratatui::Frame, state: &mut AppState) {
                 .border_style(Style::default().fg(state.theme.primary)),
         );
     f.render_widget(status_bar, main_layout[2]);
+}
+
+#[cfg(test)]
+mod font_setup_tests {
+    use super::*;
+
+    fn fake_home(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mewsic-font-test-{}-{}",
+            std::process::id(),
+            tag
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn installs_then_reports_ready() {
+        let home = fake_home("install");
+        // Fresh HOME: installs font + snippet, reports just-installed.
+        assert_eq!(ensure_custom_font_at(&home), FontSetup::Installed);
+        assert_eq!(
+            fs::read(home.join(".local/share/fonts/mewsic-icomoon.ttf")).unwrap(),
+            ICOMOON_TTF
+        );
+        assert_eq!(
+            fs::read_to_string(home.join(".config/fontconfig/conf.d/99-mewsic-icomoon.conf"))
+                .unwrap(),
+            FONTCONFIG_SNIPPET
+        );
+        // Second run sees the byte-identical file: glyph safe to use.
+        assert_eq!(ensure_custom_font_at(&home), FontSetup::Ready);
+        // Idempotent: no rewrite, still Ready.
+        assert_eq!(ensure_custom_font_at(&home), FontSetup::Ready);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn recognizes_legacy_manual_install() {
+        let home = fake_home("legacy");
+        let legacy = home.join(".fonts/icomoon.ttf");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, ICOMOON_TTF).unwrap();
+        assert_eq!(ensure_custom_font_at(&home), FontSetup::Ready);
+        let _ = fs::remove_dir_all(&home);
+    }
 }
